@@ -1,0 +1,4 @@
+services:
+  db:
+    shm_size: "3GB"
+    command: postgres -c shared_buffers=3GB -c maintenance_work_mem=1GB -c max_connections=50

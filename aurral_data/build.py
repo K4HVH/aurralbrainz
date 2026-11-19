@@ -1,0 +1,512 @@
+import gzip
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import sys
+import time
+import unicodedata
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from urllib.parse import quote
+
+import duckdb
+
+root = Path(os.environ.get("DATA_DIR", Path(__file__).resolve().parent))
+work = Path(os.environ.get("WORK", root / "work"))
+work.mkdir(exist_ok=True)
+VERSION = "v1"
+SIMILAR_LIMIT = 30
+APPEARS_ON_LIMIT = 100
+TOP_TRACKS_LIMIT = 20
+GENRE_ARTISTS_LIMIT = 200
+CACHE_CONTROL = "public, max-age=86400"
+ARTIST_IMAGE_RANK = {"poster": 0, "artist": 1, "thumb": 2, "fanart": 3, "background": 4, "banner": 8, "logo": 9}
+COVER_KINDS = {"front", "cover", "albumcover"}
+PART_KINDS = {"back", "booklet", "medium", "tray", "spine", "disc", "logo"}
+SIGNIFICANT_DIGITS = 2
+IMAGE_ORIGINS = (
+    ("https://tadb.brainzmash.cc/images/", "https://r2.theaudiodb.com/images/"),
+    ("https://tadb.brainzmash.cc/deezer/images/", "https://cdn-images.dzcdn.net/images/"),
+    ("https://imagecache.lidarr.audio/v1/caa/", "https://coverartarchive.org/release/"),
+)
+PROXY_HOSTS = ("brainzmash.cc", "lidarr.audio")
+CAA_HOSTS = ("coverartarchive.org/release/", "imagecache.lidarr.audio/v1/caa/")
+ENRICHMENT = Path(os.environ.get("ENRICHMENT", root / "enrichment.db"))
+
+
+def log(message: str) -> None:
+    print(time.strftime("%H:%M:%S"), message, flush=True)
+
+
+def connect() -> duckdb.DuckDBPyConnection:
+    con = duckdb.connect(str(work / "build.duckdb"))
+    con.execute(f"SET memory_limit='{os.environ.get('DUCKDB_MEMORY', '12GB')}'")
+    con.execute(f"SET threads={os.environ.get('DUCKDB_THREADS', '6')}")
+    con.execute(f"SET temp_directory='{work / 'tmp'}'")
+    con.execute("SET preserve_insertion_order=false")
+    return con
+
+
+def is_caa(url: str) -> bool:
+    return any(host in url for host in CAA_HOSTS)
+
+
+class Enrichment:
+    def __init__(self):
+        self.db = sqlite3.connect(ENRICHMENT)
+        self.db.execute("CREATE TABLE IF NOT EXISTS enrichment (mbid TEXT PRIMARY KEY, overview TEXT, images TEXT NOT NULL)")
+
+    def apply(self, kind: str, entity: dict) -> dict:
+        row = self.db.execute("SELECT overview, images FROM enrichment WHERE mbid = ?", (entity["id"],)).fetchone()
+        if not row:
+            return entity
+        overview, saved = row[0], json.loads(row[1])
+        entity["overview"] = entity.get("overview") or overview
+        if kind == "artist":
+            entity["images"] = entity.get("images") or saved
+        else:
+            kinds = {image["CoverType"] for image in saved}
+            caa = [image for image in entity.get("images") or [] if is_caa(image.get("Url") or "")]
+            entity["images"] = saved + [image for image in caa if image["CoverType"] not in kinds]
+        return entity
+
+    def seed(self, path: Path) -> int:
+        rows = []
+        for line in path.open():
+            try:
+                record = json.loads(line)
+            except ValueError:
+                continue
+            entity = record["v"]
+            saved = [image for image in entity.get("images") or [] if not is_caa(image.get("Url") or "")]
+            if entity.get("overview") or saved:
+                rows.append((entity["id"], entity.get("overview") or None, json.dumps(saved, ensure_ascii=False)))
+            if len(rows) >= 10_000:
+                self.db.executemany("INSERT OR REPLACE INTO enrichment VALUES (?, ?, ?)", rows)
+                rows = []
+        self.db.executemany("INSERT OR REPLACE INTO enrichment VALUES (?, ?, ?)", rows)
+        self.db.commit()
+        return self.db.execute("SELECT count(*) FROM enrichment").fetchone()[0]
+
+
+def records(path: Path):
+    enrichment = Enrichment()
+    with path.open() as source:
+        for line in source:
+            try:
+                record = json.loads(line)
+            except ValueError:
+                continue
+            yield enrichment.apply(record["t"], record["v"])
+
+
+def clean(value) -> str:
+    return str(value or "").strip()
+
+
+def clean_list(values) -> list[str]:
+    return sorted({text for text in (clean(v) for v in values or []) if text})
+
+
+def release_date(value) -> str | None:
+    text = clean(value)
+    return None if not text or text.startswith("0001-") else text
+
+
+def rating(raw) -> dict | None:
+    if not raw or raw.get("Value") is None:
+        return None
+    return {"count": raw.get("Count") or 0, "value": raw["Value"]}
+
+
+def origin_url(url: str) -> str | None:
+    for proxy, origin in IMAGE_ORIGINS:
+        if url.startswith(proxy):
+            return origin + url[len(proxy):]
+    return None if any(host in url for host in PROXY_HOSTS) else url
+
+
+def images(raw) -> list[dict]:
+    items = ({"kind": clean(i.get("CoverType")) or "Cover", "url": origin_url(clean(i.get("Url")))} for i in raw or [])
+    return sorted((item for item in items if item["url"]), key=lambda item: (item["kind"], item["url"]))
+
+
+def links(raw) -> list[dict]:
+    return sorted(({"type": clean(l.get("type")) or "external", "target": clean(l.get("target"))}
+                   for l in raw or [] if clean(l.get("target"))), key=lambda l: (l["type"], l["target"]))
+
+
+def best_artist_image(items: list[dict]) -> str | None:
+    ranked = sorted(enumerate(items), key=lambda p: (ARTIST_IMAGE_RANK.get(p[1]["kind"].lower(), 5), p[0]))
+    return ranked[0][1]["url"] if ranked else None
+
+
+def album_cover(items: list[dict]) -> str | None:
+    covers = [i for i in items if i["kind"].lower() not in PART_KINDS]
+    chosen = next((i for i in covers if i["kind"].lower() in COVER_KINDS), covers[0] if covers else None)
+    return chosen["url"] if chosen else None
+
+
+def bootleg_only(statuses: list[str]) -> bool:
+    return bool(statuses) and all(status == "Bootleg" for status in statuses)
+
+
+def genre_key(name: str) -> str:
+    text = unicodedata.normalize("NFKD", name).lower()
+    return re.sub(r"[^a-z0-9]+", "-", text).strip("-")
+
+
+class Writer:
+    def __init__(self, path: Path):
+        self.file = path.open("w")
+
+    def write(self, row: dict) -> None:
+        self.file.write(json.dumps(row, separators=(",", ":"), ensure_ascii=False))
+        self.file.write("\n")
+
+    def close(self) -> None:
+        self.file.close()
+
+
+def extract(artists_file: Path, albums_file: Path) -> None:
+    out = {name: Writer(work / f"{name}.jsonl") for name in
+           ("summaries", "releases", "credits", "recordings", "core", "artist_albums")}
+    count = 0
+    for album in records(albums_file):
+        statuses = sorted({clean(r.get("status")) for r in album.get("releases") or [] if clean(r.get("status"))})
+        official = [r for r in album.get("releases") or [] if clean(r.get("status")) == "Official"]
+        chosen = min(official or album.get("releases") or [{}], key=lambda r: (release_date(r.get("releasedate")) or "9999", r.get("id") or ""))
+        artist_ids = [a["id"] for a in album.get("artists") or []]
+        out["summaries"].write({
+            "rg": album["id"], "title": clean(album.get("title")), "type": clean(album.get("type")) or "Album",
+            "secondaryTypes": clean_list(album.get("secondarytypes")), "releaseStatuses": statuses,
+            "firstReleaseDate": release_date(album.get("releasedate")), "rating": rating(album.get("rating")),
+            "cover": album_cover(images(album.get("images"))), "trackCount": chosen.get("track_count"),
+            "artistIds": artist_ids, "bootlegOnly": bootleg_only(statuses),
+        })
+        credited: set[str] = set()
+        seen_recordings: set[str] = set()
+        canonical_first = sorted(album.get("releases") or [], key=lambda r: (
+            clean(r.get("status")) != "Official", release_date(r.get("releasedate")) or "9999", r["id"]))
+        for release in canonical_first:
+            out["releases"].write({"release": release["id"], "rg": album["id"]})
+            for track in release.get("tracks") or []:
+                for credit in track.get("credits") or []:
+                    credited.add(credit["id"])
+                recording = clean(track.get("recordingid"))
+                if recording and recording not in seen_recordings:
+                    seen_recordings.add(recording)
+                    out["recordings"].write({
+                        "recording": recording, "title": clean(track.get("trackname")), "rg": album["id"],
+                        "durationMs": track.get("durationms"), "artist": clean(track.get("artistid")) or None,
+                        "official": clean(release.get("status")) == "Official",
+                    })
+        for artist in credited - set(artist_ids):
+            out["credits"].write({"artist": artist, "rg": album["id"]})
+        count += 1
+        if count % 500_000 == 0:
+            log(f"extract: {count} albums")
+    log(f"extract: {count} albums")
+    count = 0
+    for artist in records(artists_file):
+        artist_images = images(artist.get("images"))
+        core = {
+            "id": artist["id"], "name": clean(artist.get("artistname")),
+            "sortName": clean(artist.get("sortname") or artist.get("artistname")),
+            "type": clean(artist.get("type")) or None, "status": clean(artist.get("status")) or None,
+            "disambiguation": clean(artist.get("disambiguation")), "overview": clean(artist.get("overview")),
+            "genres": clean_list(artist.get("genres")), "aliases": clean_list(artist.get("artistaliases")),
+            "images": artist_images, "links": links(artist.get("links")), "rating": rating(artist.get("rating")),
+            "oldIds": artist.get("oldids") or [],
+        }
+        out["core"].write({"id": artist["id"], "name": core["name"], "image": best_artist_image(artist_images),
+                           "genres": core["genres"], "doc": json.dumps(core, ensure_ascii=False)})
+        for entry in artist.get("Albums") or []:
+            out["artist_albums"].write({"artist": artist["id"], "rg": entry["Id"]})
+        count += 1
+        if count % 500_000 == 0:
+            log(f"extract: {count} artists")
+    log(f"extract: {count} artists")
+    for writer in out.values():
+        writer.close()
+
+
+def stats(lab: Path) -> None:
+    con = connect()
+    for name in ("summaries", "releases", "credits", "recordings", "core", "artist_albums"):
+        con.execute(f"CREATE OR REPLACE TABLE {name} AS SELECT DISTINCT * FROM read_json('{work / name}.jsonl', format='newline_delimited')")
+        log(f"stats: loaded {name}")
+    con.execute(f"""
+        CREATE OR REPLACE MACRO bucket(x) AS CASE WHEN x < {10 ** SIGNIFICANT_DIGITS} THEN x
+            ELSE (x // (10 ** (floor(log10(x)) - {SIGNIFICANT_DIGITS - 1}))::BIGINT) * (10 ** (floor(log10(x)) - {SIGNIFICANT_DIGITS - 1}))::BIGINT END
+    """)
+    con.execute(f"""
+        CREATE OR REPLACE TABLE recording_stats AS
+        SELECT mbid::UUID AS recording, bucket(sum(n)::BIGINT) AS listens, bucket(count(DISTINCT user_id)::BIGINT) AS listeners
+        FROM read_parquet('{root / 'lb' / 'recording'}/*.parquet')
+        WHERE mbid IN (SELECT recording::VARCHAR FROM recordings) GROUP BY mbid
+    """)
+    log("stats: recordings")
+    con.execute(f"""
+        CREATE OR REPLACE TABLE album_stats AS
+        SELECT r.rg, bucket(sum(l.n)::BIGINT) AS listens, bucket(count(DISTINCT l.user_id)::BIGINT) AS listeners
+        FROM read_parquet('{root / 'lb' / 'release'}/*.parquet') l JOIN releases r ON r.release::VARCHAR = l.mbid
+        GROUP BY r.rg
+    """)
+    log("stats: albums")
+    con.execute(f"""
+        CREATE OR REPLACE TABLE artist_stats AS
+        SELECT mbid::UUID AS artist, bucket(count(DISTINCT user_id)::BIGINT) AS listeners
+        FROM read_parquet('{lab / 'reduced' / 'user_artist'}/*.parquet')
+        WHERE mbid IN (SELECT id::VARCHAR FROM core) GROUP BY mbid
+    """)
+    log("stats: artists")
+    con.execute(f"""
+        CREATE OR REPLACE TABLE neighbours AS
+        SELECT artist::UUID AS artist, rank, "similar"::UUID AS "similar", name, score
+        FROM read_parquet('{root / 'similar.parquet'}') WHERE rank <= {SIMILAR_LIMIT}
+    """)
+    con.close()
+
+
+ALBUM_FIELDS = """struct_pack(id := s.rg, title := s.title, type := s.type, secondaryTypes := s.secondaryTypes,
+    releaseStatuses := s.releaseStatuses, firstReleaseDate := s.firstReleaseDate, rating := s.rating,
+    cover := s.cover, trackCount := s.trackCount, listens := coalesce(st.listens, 0), listeners := coalesce(st.listeners, 0))"""
+
+
+def artist_pieces(con: duckdb.DuckDBPyConnection) -> None:
+    con.execute(f"""
+        CREATE OR REPLACE TABLE piece_albums AS
+        SELECT a.artist, to_json(list({ALBUM_FIELDS} ORDER BY s.firstReleaseDate DESC NULLS LAST, s.title, s.rg)) AS albums
+        FROM artist_albums a JOIN summaries s ON s.rg = a.rg LEFT JOIN album_stats st ON st.rg = s.rg
+        WHERE NOT s.bootlegOnly GROUP BY a.artist
+    """)
+    con.execute(f"""
+        CREATE OR REPLACE TABLE piece_appears AS
+        SELECT artist, to_json(list(album ORDER BY rank)) AS appears FROM (
+            SELECT c.artist, struct_pack(album := {ALBUM_FIELDS}, artistId := s.artistIds[1],
+                       artistName := coalesce(owner.name, '')) AS album,
+                   row_number() OVER (PARTITION BY c.artist ORDER BY st.listeners DESC NULLS LAST, s.firstReleaseDate DESC NULLS LAST, s.rg) AS rank
+            FROM credits c JOIN summaries s ON s.rg = c.rg LEFT JOIN album_stats st ON st.rg = s.rg
+            LEFT JOIN core owner ON owner.id = s.artistIds[1]
+            WHERE NOT s.bootlegOnly
+              AND NOT EXISTS (SELECT 1 FROM artist_albums own WHERE own.artist = c.artist AND own.rg = c.rg)
+        ) WHERE rank <= {APPEARS_ON_LIMIT} GROUP BY artist
+    """)
+    con.execute(f"""
+        CREATE OR REPLACE TABLE piece_tracks AS
+        SELECT artist, to_json(list(track ORDER BY rank)) AS tracks FROM (
+            SELECT artist, listeners, struct_pack(recordingId := recording, title := title, albumId := rg,
+                       durationMs := durationMs, listens := listens, listeners := listeners) AS track,
+                   row_number() OVER (PARTITION BY artist ORDER BY listeners DESC, listens DESC, recording) AS rank
+            FROM (
+                SELECT *, row_number() OVER (
+                    PARTITION BY artist, regexp_replace(lower(replace(title, '&', 'and')), '[^[:alnum:]]+', '', 'g')
+                    ORDER BY listeners DESC, listens DESC, recording) AS variant
+                FROM (
+                    SELECT r.artist, r.recording, st.listens, st.listeners,
+                           arg_max(r.title, pick) AS title,
+                           arg_max(r.durationMs, pick) AS durationMs,
+                           arg_max(r.rg, pick) AS rg
+                    FROM (SELECT r.*, (r.official::INT * 4 + (s.type = 'Album')::INT * 2 + (len(s.secondaryTypes) = 0)::INT)::VARCHAR || r.rg::VARCHAR AS pick
+                          FROM recordings r JOIN summaries s ON s.rg = r.rg WHERE NOT s.bootlegOnly) r
+                    JOIN recording_stats st ON st.recording = r.recording
+                    WHERE r.artist IS NOT NULL
+                    GROUP BY r.artist, r.recording, st.listens, st.listeners
+                )
+            ) WHERE variant = 1
+        ) WHERE rank <= {TOP_TRACKS_LIMIT} GROUP BY artist
+    """)
+    con.execute("""
+        CREATE OR REPLACE TABLE piece_similar AS
+        SELECT n.artist, to_json(list(struct_pack(id := n."similar", name := coalesce(c.name, n.name), score := n.score, image := c.image) ORDER BY n.rank)) AS similar
+        FROM neighbours n LEFT JOIN core c ON c.id = n."similar" GROUP BY n.artist
+    """)
+    log("artists: pieces built")
+
+
+class Publisher:
+    def __init__(self, dry_run: bool):
+        self.dry_run = dry_run
+        self.state = sqlite3.connect(work / "published.db" if dry_run else root / "published.db")
+        self.state.execute("CREATE TABLE IF NOT EXISTS files (key TEXT PRIMARY KEY, hash TEXT NOT NULL)")
+        self.pool = ThreadPoolExecutor(48)
+        self.pending: list[tuple[str, str, bytes]] = []
+        self.uploaded = 0
+        if not dry_run:
+            import boto3
+            from botocore.config import Config
+            self.s3 = boto3.client(
+                "s3", endpoint_url=os.environ["R2_ENDPOINT"], region_name="auto",
+                aws_access_key_id=os.environ["R2_ACCESS_KEY_ID"],
+                aws_secret_access_key=os.environ["R2_SECRET_ACCESS_KEY"],
+                config=Config(max_pool_connections=64, retries={"max_attempts": 8, "mode": "adaptive"}),
+            )
+        self.sample = Writer(work / "sample.jsonl") if dry_run else None
+
+    def add(self, path: str, document: dict, aliases: list[str] = ()) -> None:
+        raw = json.dumps(document, separators=(",", ":"), ensure_ascii=False).encode()
+        digest = hashlib.sha1(raw).hexdigest()
+        body = None
+        for key in [f"{VERSION}/{path}", *(f"{VERSION}/{path.rsplit('/', 1)[0]}/{alias}" for alias in aliases)]:
+            known = self.state.execute("SELECT hash FROM files WHERE key = ?", (key,)).fetchone()
+            if known and known[0] == digest:
+                continue
+            body = body or gzip.compress(raw, 6)
+            self.pending.append((key, digest, body))
+        if len(self.pending) >= 2000:
+            self.flush()
+
+    def put(self, item: tuple[str, str, bytes]) -> None:
+        key, _, body = item
+        if self.dry_run:
+            return
+        self.s3.put_object(Bucket=os.environ["R2_BUCKET"], Key=key, Body=body, ContentEncoding="gzip",
+                           ContentType="application/json; charset=utf-8", CacheControl=CACHE_CONTROL)
+
+    def flush(self) -> None:
+        if not self.pending:
+            return
+        list(self.pool.map(self.put, self.pending))
+        if self.dry_run:
+            with (work / "digests.tsv").open("a") as digests:
+                digests.writelines(f"{key}\t{digest}\n" for key, digest, _ in self.pending)
+            for key, digest, body in self.pending[:50]:
+                self.sample.write({"key": key, "bytes": len(body), "doc": json.loads(gzip.decompress(body))})
+        else:
+            self.state.executemany("INSERT OR REPLACE INTO files VALUES (?, ?)", [(k, d) for k, d, _ in self.pending])
+            self.state.commit()
+        self.uploaded += len(self.pending)
+        self.pending = []
+
+
+def publish_artists(publisher: Publisher, only: set[str] | None) -> None:
+    con = connect()
+    artist_pieces(con)
+    cursor = con.execute("""
+        SELECT c.id::VARCHAR, c.doc, s.listeners, a.albums, p.appears, t.tracks, n.similar
+        FROM core c LEFT JOIN artist_stats s ON s.artist = c.id LEFT JOIN piece_albums a ON a.artist = c.id
+        LEFT JOIN piece_appears p ON p.artist = c.id LEFT JOIN piece_tracks t ON t.artist = c.id
+        LEFT JOIN piece_similar n ON n.artist = c.id
+    """)
+    count = 0
+    while rows := cursor.fetchmany(5000):
+        for mbid, doc, listeners, albums, appears, tracks, similar in rows:
+            if only is not None and mbid not in only:
+                continue
+            document = json.loads(doc)
+            old_ids = document.pop("oldIds")
+            appears_on = [{**entry["album"], "artistId": entry["artistId"], "artistName": entry["artistName"]}
+                          for entry in json.loads(appears or "[]")]
+            document.update(listeners=listeners or 0, albums=json.loads(albums or "[]"), appearsOn=appears_on,
+                            topTracks=json.loads(tracks or "[]"), similar=json.loads(similar or "[]"))
+            publisher.add(f"artist/{mbid}", document, old_ids)
+            count += 1
+        log(f"artists: {count} written, {publisher.uploaded} uploads")
+    publisher.flush()
+    con.close()
+
+
+def album_document(album: dict, stats: tuple | None, names: dict[str, str]) -> dict:
+    artists = [{"id": a["id"], "name": clean(a.get("artistname")), "sortName": clean(a.get("sortname") or a.get("artistname")),
+                "aliases": clean_list(a.get("artistaliases")), "disambiguation": clean(a.get("disambiguation"))}
+               for a in album.get("artists") or []]
+    known = {a["id"]: a["name"] for a in artists} | names
+    album_images = images(album.get("images"))
+    releases = []
+    for release in sorted(album.get("releases") or [], key=lambda r: (release_date(r.get("releasedate")) or "9999", r["id"])):
+        tracks = []
+        for track in sorted(release.get("tracks") or [], key=lambda t: (t.get("mediumnumber") or 0, t.get("trackposition") or 0, t.get("id") or "")):
+            entry = {
+                "id": clean(track.get("id")), "recordingId": clean(track.get("recordingid")),
+                "oldRecordingIds": clean_list(track.get("oldrecordingids")), "title": clean(track.get("trackname")),
+                "trackNumber": track.get("trackposition"), "trackPosition": track.get("trackposition"),
+                "mediumNumber": track.get("mediumnumber"), "durationMs": track.get("durationms"),
+                "artistId": clean(track.get("artistid")) or None,
+            }
+            credits = track.get("credits") or []
+            plain = len(credits) == 1 and credits[0]["id"] == entry["artistId"] and credits[0]["name"] == known.get(entry["artistId"])
+            if credits and not plain:
+                entry["credits"] = credits
+            tracks.append(entry)
+        releases.append({
+            "id": release["id"], "title": clean(release.get("title")), "status": clean(release.get("status")) or None,
+            "country": clean_list(release.get("country")), "label": clean_list(release.get("label")),
+            "media": [{"format": clean(m.get("Format")), "name": clean(m.get("Name")), "position": m.get("Position")}
+                      for m in release.get("media") or []],
+            "trackCount": release.get("track_count"), "tracks": tracks,
+            "releaseDate": release_date(release.get("releasedate")), "disambiguation": clean(release.get("disambiguation")),
+        })
+    return {
+        "id": album["id"], "title": clean(album.get("title")),
+        "artistId": clean(album.get("artistid")) or (artists[0]["id"] if artists else None), "artists": artists,
+        "type": clean(album.get("type")) or "Album", "secondaryTypes": clean_list(album.get("secondarytypes")),
+        "releaseDate": release_date(album.get("releasedate")), "genres": clean_list(album.get("genres")),
+        "aliases": clean_list(album.get("aliases")), "overview": clean(album.get("overview")),
+        "images": album_images, "cover": album_cover(album_images), "links": links(album.get("links")),
+        "releases": releases, "rating": rating(album.get("rating")),
+        "listens": stats[0] if stats else 0, "listeners": stats[1] if stats else 0,
+    }
+
+
+def publish_albums(publisher: Publisher, albums_file: Path, only: set[str] | None) -> None:
+    con = connect()
+    album_stats = {rg: (listens, listeners) for rg, listens, listeners in con.execute("SELECT rg::VARCHAR, listens, listeners FROM album_stats").fetchall()}
+    names = dict(con.execute("SELECT id::VARCHAR, name FROM core").fetchall())
+    con.close()
+    count = 0
+    for album in records(albums_file):
+        if only is not None and album["id"] not in only:
+            continue
+        publisher.add(f"album/{album['id']}", album_document(album, album_stats.get(album["id"]), names), album.get("oldids") or [])
+        count += 1
+        if count % 100_000 == 0:
+            log(f"albums: {count} written, {publisher.uploaded} uploads")
+    publisher.flush()
+    log(f"albums: {count} written, {publisher.uploaded} uploads")
+
+
+def publish_genres(publisher: Publisher) -> None:
+    con = connect()
+    rows = con.execute(f"""
+        SELECT genre, to_json(list(struct_pack(id := id, name := name, image := image, listeners := listeners) ORDER BY rank))
+        FROM (
+            SELECT genre, c.id, c.name, c.image, coalesce(s.listeners, 0) AS listeners,
+                   row_number() OVER (PARTITION BY genre ORDER BY coalesce(s.listeners, 0) DESC, c.id) AS rank
+            FROM (SELECT id, name, image, unnest(genres) AS genre FROM core) c
+            LEFT JOIN artist_stats s ON s.artist = c.id
+        ) WHERE rank <= {GENRE_ARTISTS_LIMIT} GROUP BY genre
+    """).fetchall()
+    con.close()
+    index = []
+    for genre, artists in rows:
+        key = genre_key(genre)
+        if not key:
+            continue
+        members = json.loads(artists)
+        publisher.add(f"genre/{quote(key)}", {"name": genre, "artists": members})
+        index.append({"key": key, "name": genre, "artists": len(members)})
+    publisher.add("genres", {"genres": sorted(index, key=lambda g: g["name"].lower())})
+    publisher.flush()
+    log(f"genres: {len(index)} written, {publisher.uploaded} uploads")
+
+
+if __name__ == "__main__":
+    stage = sys.argv[1]
+    only = set(Path(os.environ["ONLY"]).read_text().split()) if os.environ.get("ONLY") else None
+    dry_run = os.environ.get("DRY_RUN") == "1"
+    if stage == "enrich":
+        for path in sys.argv[2:]:
+            log(f"enrich: {path}: {Enrichment().seed(Path(path))} entries")
+    elif stage == "extract":
+        extract(Path(sys.argv[2]), Path(sys.argv[3]))
+    elif stage == "stats":
+        stats(Path(sys.argv[2]))
+    elif stage == "artists":
+        publish_artists(Publisher(dry_run), only)
+    elif stage == "albums":
+        publish_albums(Publisher(dry_run), Path(sys.argv[2]), only)
+    elif stage == "genres":
+        publish_genres(Publisher(dry_run))

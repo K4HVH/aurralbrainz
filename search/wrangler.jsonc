@@ -1,0 +1,7 @@
+{
+  "name": "aurral-data-search",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-01",
+  "routes": [{ "pattern": "data.aurral.org/search/*", "zone_name": "aurral.org" }],
+  "vars": { "UPSTREAM": "https://lidarrapi.brainzmash.cc" }
+}

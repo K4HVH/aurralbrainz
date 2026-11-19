@@ -1,0 +1,102 @@
+import asyncio
+import datetime
+import json
+import os
+import sys
+from pathlib import Path
+
+import asyncpg
+
+SQL = Path(__file__).resolve().parent / "sql"
+BATCH = int(os.environ.get("BATCH", "100"))
+CAA_TYPES = {"Front": "Cover", "Medium": "Disc"}
+
+
+def query(name: str) -> str:
+    return (SQL / f"{name}.sql").read_text()
+
+
+def link_type(url: str) -> str:
+    domain = url.split("/")[2]
+    parts = domain.split(".")
+    if len(parts) < 2:
+        return domain
+    return parts[-2] if parts[-2] != "co" else parts[-3]
+
+
+def with_links(entity: dict) -> dict:
+    entity["links"] = [{"target": url, "type": link_type(url)} for url in entity["links"]]
+    return entity
+
+
+def caa_images(raw: list[dict] | None) -> list[dict]:
+    art: dict[str, str] = {}
+    for image in raw or []:
+        kind = CAA_TYPES.get(image["type"])
+        if kind and kind not in art:
+            art[kind] = f"https://coverartarchive.org/release/{image['release_gid']}/{image['image_id']}-1200.jpg"
+    return [{"CoverType": kind, "Url": url} for kind, url in art.items()]
+
+
+def emit(kind: str, entity: dict) -> None:
+    sys.stdout.write(json.dumps({"t": kind, "id": entity["id"], "v": entity},
+                                separators=(",", ":"), ensure_ascii=False, default=str))
+    sys.stdout.write("\n")
+
+
+async def artists_by_id(db: asyncpg.Pool, ids: list[str]) -> list[dict]:
+    rows = await db.fetch(query("artist_by_id"), ids)
+    return [with_links(json.loads(row["artist"])) for row in rows]
+
+
+async def export_artists(db: asyncpg.Pool, ids: list[str]) -> None:
+    for start in range(0, len(ids), BATCH):
+        batch = ids[start:start + BATCH]
+        albums: dict[str, list[dict]] = {}
+        for row in await db.fetch(query("artist_release_groups"), batch):
+            albums.setdefault(str(row["artist"]), []).append({"Id": str(row["gid"])})
+        for artist in await artists_by_id(db, batch):
+            artist["Albums"] = albums.get(artist["id"], [])
+            emit("artist", artist)
+
+
+async def export_albums(db: asyncpg.Pool, ids: list[str]) -> None:
+    for start in range(0, len(ids), BATCH):
+        batch = ids[start:start + BATCH]
+        albums = [with_links(json.loads(row["album"])) for row in await db.fetch(query("release_group_by_id"), batch)]
+        credits = {str(row["track"]): json.loads(row["credits"]) for row in await db.fetch(query("track_credits"), batch)}
+        credited = sorted({gid for album in albums for gid in album["artistids"]})
+        artists = {artist["id"]: artist for offset in range(0, len(credited), BATCH)
+                   for artist in await artists_by_id(db, credited[offset:offset + BATCH])}
+        for album in albums:
+            album["artists"] = [artists[gid] for gid in album.pop("artistids") if gid in artists]
+            album["images"] = caa_images(album["images"])
+            for release in album["releases"]:
+                for track in release["tracks"]:
+                    track["credits"] = credits.get(track["id"], [])
+            emit("album", album)
+
+
+async def ids_for(db: asyncpg.Pool, kind: str, mode: str, since: str | None) -> list[str]:
+    if mode == "all":
+        rows = await db.fetch(query("all_artist_ids" if kind == "artist" else "all_release_group_ids"))
+    elif mode == "since":
+        moment = datetime.datetime.fromisoformat(since.replace("Z", "+00:00"))
+        rows = await db.fetch(query(f"updated_{kind}s"), moment)
+    else:
+        return [line.strip() for line in sys.stdin if line.strip()]
+    return sorted(str(row["gid"]) for row in rows)
+
+
+async def main() -> None:
+    kind = sys.argv[1]
+    mode = sys.argv[2] if len(sys.argv) > 2 else "stdin"
+    async with asyncpg.create_pool(os.environ.get("MUSICBRAINZ_DSN", "postgresql://musicbrainz:musicbrainz@127.0.0.1:5432/musicbrainz_db"),
+                                   min_size=1, max_size=2, command_timeout=600) as db:
+        ids = await ids_for(db, kind, mode, sys.argv[3] if len(sys.argv) > 3 else None)
+        print(f"exporting {len(ids)} {kind}s", file=sys.stderr, flush=True)
+        await (export_artists if kind == "artist" else export_albums)(db, ids)
+    sys.stdout.flush()
+
+
+asyncio.run(main())
