@@ -176,7 +176,7 @@ SCHEMAS = {
     "summaries": ("rg", {"rg": "UUID", "title": "VARCHAR", "type": "VARCHAR", "secondaryTypes": "VARCHAR[]",
                          "releaseStatuses": "VARCHAR[]", "firstReleaseDate": "VARCHAR",
                          "rating": "STRUCT(count BIGINT, value DOUBLE)", "cover": "VARCHAR", "trackCount": "BIGINT",
-                         "artistIds": "UUID[]", "bootlegOnly": "BOOLEAN"}),
+                         "artistId": "UUID", "artistIds": "UUID[]", "bootlegOnly": "BOOLEAN"}),
     "releases": ("rg", {"release": "UUID", "rg": "UUID"}),
     "credits": ("rg", {"artist": "UUID", "rg": "UUID"}),
     "recordings": ("rg", {"recording": "UUID", "title": "VARCHAR", "rg": "UUID", "durationMs": "BIGINT",
@@ -221,12 +221,13 @@ def stage_albums(albums_file: Path, out: dict[str, Writer], names: dict[str, str
         statuses = sorted({clean(r.get("status")) for r in album.get("releases") or [] if clean(r.get("status"))})
         official = [r for r in album.get("releases") or [] if clean(r.get("status")) == "Official"]
         chosen = min(official or album.get("releases") or [{}], key=lambda r: (release_date(r.get("releasedate")) or "9999", r.get("id") or ""))
-        artist_ids = [a["id"] for a in album.get("artists") or []]
+        artist_ids = sorted(a["id"] for a in album.get("artists") or [])
         out["summaries"].write({
             "rg": album["id"], "title": clean(album.get("title")), "type": clean(album.get("type")) or "Album",
             "secondaryTypes": clean_list(album.get("secondarytypes")), "releaseStatuses": statuses,
             "firstReleaseDate": release_date(album.get("releasedate")), "rating": rating(album.get("rating")),
             "cover": album_cover(images(album.get("images"))), "trackCount": chosen.get("track_count"),
+            "artistId": clean(album.get("artistid")) or (artist_ids[0] if artist_ids else None),
             "artistIds": artist_ids, "bootlegOnly": bootleg_only(statuses),
         })
         credited: set[str] = set()
@@ -338,11 +339,11 @@ def artist_pieces(con: duckdb.DuckDBPyConnection) -> None:
     con.execute(f"""
         CREATE OR REPLACE TABLE piece_appears AS
         SELECT artist, to_json(list(album ORDER BY rank)) AS appears FROM (
-            SELECT c.artist, struct_pack(album := {ALBUM_FIELDS}, artistId := s.artistIds[1],
+            SELECT c.artist, struct_pack(album := {ALBUM_FIELDS}, artistId := s.artistId,
                        artistName := coalesce(owner.name, '')) AS album,
                    row_number() OVER (PARTITION BY c.artist ORDER BY st.listeners DESC NULLS LAST, s.firstReleaseDate DESC NULLS LAST, s.rg) AS rank
             FROM credits c JOIN summaries s ON s.rg = c.rg LEFT JOIN album_stats st ON st.rg = s.rg
-            LEFT JOIN core owner ON owner.id = s.artistIds[1]
+            LEFT JOIN core owner ON owner.id = s.artistId
             WHERE NOT s.bootlegOnly
               AND NOT EXISTS (SELECT 1 FROM artist_albums own WHERE own.artist = c.artist AND own.rg = c.rg)
         ) WHERE rank <= {APPEARS_ON_LIMIT} GROUP BY artist
