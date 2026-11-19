@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import sqlite3
 import sys
 import time
@@ -26,6 +27,7 @@ ARTIST_IMAGE_RANK = {"poster": 0, "artist": 1, "thumb": 2, "fanart": 3, "backgro
 COVER_KINDS = {"front", "cover", "albumcover"}
 PART_KINDS = {"back", "booklet", "medium", "tray", "spine", "disc", "logo"}
 SIGNIFICANT_DIGITS = 2
+PARTITIONS = 32
 IMAGE_ORIGINS = (
     ("https://tadb.brainzmash.cc/images/", "https://r2.theaudiodb.com/images/"),
     ("https://tadb.brainzmash.cc/deezer/images/", "https://cdn-images.dzcdn.net/images/"),
@@ -289,33 +291,37 @@ def ingest(artists_file: Path, albums_file: Path) -> None:
     con.close()
 
 
+def counted(con: duckdb.DuckDBPyConnection, table: str, key: str, source: str) -> None:
+    parts = work / f"parts-{table}"
+    shutil.rmtree(parts, ignore_errors=True)
+    con.execute(f"COPY (SELECT *, hash(key) % {PARTITIONS} AS part FROM ({source})) TO '{parts}' (FORMAT parquet, PARTITION_BY (part))")
+    con.execute(f"CREATE OR REPLACE TABLE {table} ({key} UUID, listens BIGINT, listeners BIGINT)")
+    for part in range(PARTITIONS):
+        if (parts / f"part={part}").exists():
+            con.execute(f"""
+                INSERT INTO {table}
+                SELECT key::UUID, bucket(sum(n)::BIGINT), bucket(count(DISTINCT user_id)::BIGINT)
+                FROM read_parquet('{parts}/part={part}/*.parquet') GROUP BY key
+            """)
+    shutil.rmtree(parts)
+    log(f"stats: {table} has {con.execute(f'SELECT count(*) FROM {table}').fetchone()[0]} rows")
+
+
 def stats(lab: Path) -> None:
     con = connect()
     con.execute(f"""
         CREATE OR REPLACE MACRO bucket(x) AS CASE WHEN x < {10 ** SIGNIFICANT_DIGITS} THEN x
             ELSE (x // (10 ** (floor(log10(x)) - {SIGNIFICANT_DIGITS - 1}))::BIGINT) * (10 ** (floor(log10(x)) - {SIGNIFICANT_DIGITS - 1}))::BIGINT END
     """)
-    con.execute(f"""
-        CREATE OR REPLACE TABLE recording_stats AS
-        SELECT mbid::UUID AS recording, bucket(sum(n)::BIGINT) AS listens, bucket(count(DISTINCT user_id)::BIGINT) AS listeners
-        FROM read_parquet('{root / 'lb' / 'recording'}/*.parquet')
-        WHERE mbid IN (SELECT recording::VARCHAR FROM recordings) GROUP BY mbid
-    """)
-    log("stats: recordings")
-    con.execute(f"""
-        CREATE OR REPLACE TABLE album_stats AS
-        SELECT r.rg, bucket(sum(l.n)::BIGINT) AS listens, bucket(count(DISTINCT l.user_id)::BIGINT) AS listeners
-        FROM read_parquet('{root / 'lb' / 'release'}/*.parquet') l JOIN releases r ON r.release::VARCHAR = l.mbid
-        GROUP BY r.rg
-    """)
-    log("stats: albums")
-    con.execute(f"""
-        CREATE OR REPLACE TABLE artist_stats AS
-        SELECT mbid::UUID AS artist, bucket(count(DISTINCT user_id)::BIGINT) AS listeners
-        FROM read_parquet('{lab / 'reduced' / 'user_artist'}/*.parquet')
-        WHERE mbid IN (SELECT id::VARCHAR FROM core) GROUP BY mbid
-    """)
-    log("stats: artists")
+    counted(con, "recording_stats", "recording",
+            f"SELECT mbid AS key, user_id, n FROM read_parquet('{root / 'lb' / 'recording'}/*.parquet') "
+            "WHERE mbid IN (SELECT recording::VARCHAR FROM recordings)")
+    counted(con, "album_stats", "rg",
+            f"SELECT r.rg::VARCHAR AS key, l.user_id, l.n FROM read_parquet('{root / 'lb' / 'release'}/*.parquet') l "
+            "JOIN releases r ON r.release::VARCHAR = l.mbid")
+    counted(con, "artist_stats", "artist",
+            f"SELECT mbid AS key, user_id, listens AS n FROM read_parquet('{lab / 'reduced' / 'user_artist'}/*.parquet') "
+            "WHERE mbid IN (SELECT id::VARCHAR FROM core)")
     con.execute(f"""
         CREATE OR REPLACE TABLE neighbours AS
         SELECT artist::UUID AS artist, rank, "similar"::UUID AS "similar", name, score

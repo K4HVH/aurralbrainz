@@ -1,9 +1,0 @@
-[Unit]
-Description=Monthly similar-artist rebuild, before that day's update
-
-[Timer]
-OnCalendar=*-*-02 00:30:00
-Persistent=true
-
-[Install]
-WantedBy=timers.target
