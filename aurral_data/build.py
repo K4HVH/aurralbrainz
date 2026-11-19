@@ -219,7 +219,7 @@ def extract(artists_file: Path, albums_file: Path) -> None:
             "disambiguation": clean(artist.get("disambiguation")), "overview": clean(artist.get("overview")),
             "genres": clean_list(artist.get("genres")), "aliases": clean_list(artist.get("artistaliases")),
             "images": artist_images, "links": links(artist.get("links")), "rating": rating(artist.get("rating")),
-            "oldIds": artist.get("oldids") or [],
+            "oldIds": clean_list(artist.get("oldids")),
         }
         out["core"].write({"id": artist["id"], "name": core["name"], "image": best_artist_image(artist_images),
                            "genres": core["genres"], "doc": json.dumps(core, ensure_ascii=False)})
@@ -413,6 +413,8 @@ def album_document(album: dict, stats: tuple | None, names: dict[str, str]) -> d
     artists = [{"id": a["id"], "name": clean(a.get("artistname")), "sortName": clean(a.get("sortname") or a.get("artistname")),
                 "aliases": clean_list(a.get("artistaliases")), "disambiguation": clean(a.get("disambiguation"))}
                for a in album.get("artists") or []]
+    primary = clean(album.get("artistid"))
+    artists.sort(key=lambda a: (a["id"] != primary, a["name"].lower(), a["id"]))
     known = {a["id"]: a["name"] for a in artists} | names
     album_images = images(album.get("images"))
     releases = []
