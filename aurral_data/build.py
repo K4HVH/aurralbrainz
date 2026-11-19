@@ -26,7 +26,8 @@ CACHE_CONTROL = "public, max-age=86400"
 ARTIST_IMAGE_RANK = {"poster": 0, "artist": 1, "thumb": 2, "fanart": 3, "background": 4, "banner": 8, "logo": 9}
 COVER_KINDS = {"front", "cover", "albumcover"}
 PART_KINDS = {"back", "booklet", "medium", "tray", "spine", "disc", "logo"}
-SIGNIFICANT_DIGITS = 2
+RANK_DIGITS = 2
+SHOWN_DIGITS = 1
 PARTITIONS = 32
 IMAGE_ORIGINS = (
     ("https://tadb.brainzmash.cc/images/", "https://r2.theaudiodb.com/images/"),
@@ -48,6 +49,12 @@ def connect() -> duckdb.DuckDBPyConnection:
     con.execute(f"SET threads={os.environ.get('DUCKDB_THREADS', '6')}")
     con.execute(f"SET temp_directory='{work / 'tmp'}'")
     con.execute("SET preserve_insertion_order=false")
+    con.execute("""
+        CREATE OR REPLACE TEMP MACRO significant(x, digits) AS CASE WHEN x < 10 ** digits THEN x
+            ELSE (x // (10 ** (floor(log10(x)) - (digits - 1)))::BIGINT) * (10 ** (floor(log10(x)) - (digits - 1)))::BIGINT END
+    """)
+    con.execute(f"CREATE OR REPLACE TEMP MACRO ranked(x) AS significant(x, {RANK_DIGITS})")
+    con.execute(f"CREATE OR REPLACE TEMP MACRO shown(x) AS significant(coalesce(x, 0), {SHOWN_DIGITS})")
     return con
 
 
@@ -185,7 +192,7 @@ SCHEMAS = {
                           "artist": "UUID", "official": "BOOLEAN"}),
     "album_docs": ("rg", {"rg": "UUID", "doc": "VARCHAR", "aliases": "VARCHAR[]"}),
 }
-EXTRA_COLUMNS = {"album_docs": ', "listens" BIGINT, "listeners" BIGINT, "dirty" BOOLEAN DEFAULT true'}
+EXTRA_COLUMNS = {"album_docs": ', "listeners" BIGINT, "dirty" BOOLEAN DEFAULT true'}
 ARTIST_TABLES = ("core", "artist_albums")
 ALBUM_TABLES = ("summaries", "releases", "credits", "recordings", "album_docs")
 
@@ -295,12 +302,12 @@ def counted(con: duckdb.DuckDBPyConnection, table: str, key: str, source: str) -
     parts = work / f"parts-{table}"
     shutil.rmtree(parts, ignore_errors=True)
     con.execute(f"COPY (SELECT *, hash(key) % {PARTITIONS} AS part FROM ({source})) TO '{parts}' (FORMAT parquet, PARTITION_BY (part))")
-    con.execute(f"CREATE OR REPLACE TABLE {table} ({key} UUID, listens BIGINT, listeners BIGINT)")
+    con.execute(f"CREATE OR REPLACE TABLE {table} ({key} UUID, listeners BIGINT)")
     for part in range(PARTITIONS):
         if (parts / f"part={part}").exists():
             con.execute(f"""
                 INSERT INTO {table}
-                SELECT key::UUID, bucket(sum(n)::BIGINT), bucket(count(DISTINCT user_id)::BIGINT)
+                SELECT key::UUID, ranked(count(DISTINCT user_id)::BIGINT)
                 FROM read_parquet('{parts}/part={part}/*.parquet') GROUP BY key
             """)
     shutil.rmtree(parts)
@@ -309,18 +316,14 @@ def counted(con: duckdb.DuckDBPyConnection, table: str, key: str, source: str) -
 
 def stats(lab: Path) -> None:
     con = connect()
-    con.execute(f"""
-        CREATE OR REPLACE MACRO bucket(x) AS CASE WHEN x < {10 ** SIGNIFICANT_DIGITS} THEN x
-            ELSE (x // (10 ** (floor(log10(x)) - {SIGNIFICANT_DIGITS - 1}))::BIGINT) * (10 ** (floor(log10(x)) - {SIGNIFICANT_DIGITS - 1}))::BIGINT END
-    """)
     counted(con, "recording_stats", "recording",
-            f"SELECT mbid AS key, user_id, n FROM read_parquet('{root / 'lb' / 'recording'}/*.parquet') "
+            f"SELECT mbid AS key, user_id FROM read_parquet('{root / 'lb' / 'recording'}/*.parquet') "
             "WHERE mbid IN (SELECT recording::VARCHAR FROM recordings)")
     counted(con, "album_stats", "rg",
-            f"SELECT r.rg::VARCHAR AS key, l.user_id, l.n FROM read_parquet('{root / 'lb' / 'release'}/*.parquet') l "
+            f"SELECT r.rg::VARCHAR AS key, l.user_id FROM read_parquet('{root / 'lb' / 'release'}/*.parquet') l "
             "JOIN releases r ON r.release::VARCHAR = l.mbid")
     counted(con, "artist_stats", "artist",
-            f"SELECT mbid AS key, user_id, listens AS n FROM read_parquet('{lab / 'reduced' / 'user_artist'}/*.parquet') "
+            f"SELECT mbid AS key, user_id FROM read_parquet('{lab / 'reduced' / 'user_artist'}/*.parquet') "
             "WHERE mbid IN (SELECT id::VARCHAR FROM core)")
     con.execute(f"""
         CREATE OR REPLACE TABLE neighbours AS
@@ -332,7 +335,7 @@ def stats(lab: Path) -> None:
 
 ALBUM_FIELDS = """struct_pack(id := s.rg, title := s.title, type := s.type, secondaryTypes := s.secondaryTypes,
     releaseStatuses := s.releaseStatuses, firstReleaseDate := s.firstReleaseDate, rating := s.rating,
-    cover := s.cover, trackCount := s.trackCount, listens := coalesce(st.listens, 0), listeners := coalesce(st.listeners, 0))"""
+    cover := s.cover, trackCount := s.trackCount, listeners := shown(st.listeners))"""
 
 
 def artist_pieces(con: duckdb.DuckDBPyConnection) -> None:
@@ -358,14 +361,14 @@ def artist_pieces(con: duckdb.DuckDBPyConnection) -> None:
         CREATE OR REPLACE TABLE piece_tracks AS
         SELECT artist, to_json(list(track ORDER BY rank)) AS tracks FROM (
             SELECT artist, listeners, struct_pack(recordingId := recording, title := title, albumId := rg,
-                       durationMs := durationMs, listens := listens, listeners := listeners) AS track,
-                   row_number() OVER (PARTITION BY artist ORDER BY listeners DESC, listens DESC, recording) AS rank
+                       durationMs := durationMs, listeners := shown(listeners)) AS track,
+                   row_number() OVER (PARTITION BY artist ORDER BY listeners DESC, recording) AS rank
             FROM (
                 SELECT *, row_number() OVER (
                     PARTITION BY artist, regexp_replace(lower(replace(title, '&', 'and')), '[^[:alnum:]]+', '', 'g')
-                    ORDER BY listeners DESC, listens DESC, recording) AS variant
+                    ORDER BY listeners DESC, recording) AS variant
                 FROM (
-                    SELECT r.artist, r.recording, st.listens, st.listeners,
+                    SELECT r.artist, r.recording, st.listeners,
                            arg_max(r.title, pick) AS title,
                            arg_max(r.durationMs, pick) AS durationMs,
                            arg_max(r.rg, pick) AS rg
@@ -373,7 +376,7 @@ def artist_pieces(con: duckdb.DuckDBPyConnection) -> None:
                           FROM recordings r JOIN summaries s ON s.rg = r.rg WHERE NOT s.bootlegOnly) r
                     JOIN recording_stats st ON st.recording = r.recording
                     WHERE r.artist IS NOT NULL
-                    GROUP BY r.artist, r.recording, st.listens, st.listeners
+                    GROUP BY r.artist, r.recording, st.listeners
                 )
             ) WHERE variant = 1
         ) WHERE rank <= {TOP_TRACKS_LIMIT} GROUP BY artist
@@ -445,7 +448,7 @@ def publish_artists(publisher: Publisher, only: set[str] | None) -> None:
     con = connect()
     artist_pieces(con)
     cursor = con.execute("""
-        SELECT c.id::VARCHAR, c.doc, s.listeners, a.albums, p.appears, t.tracks, n.similar
+        SELECT c.id::VARCHAR, c.doc, shown(s.listeners), a.albums, p.appears, t.tracks, n.similar
         FROM core c LEFT JOIN artist_stats s ON s.artist = c.id LEFT JOIN piece_albums a ON a.artist = c.id
         LEFT JOIN piece_appears p ON p.artist = c.id LEFT JOIN piece_tracks t ON t.artist = c.id
         LEFT JOIN piece_similar n ON n.artist = c.id
@@ -459,7 +462,7 @@ def publish_artists(publisher: Publisher, only: set[str] | None) -> None:
             old_ids = document.pop("oldIds")
             appears_on = [{**entry["album"], "artistId": entry["artistId"], "artistName": entry["artistName"]}
                           for entry in json.loads(appears or "[]")]
-            document.update(listeners=listeners or 0, albums=json.loads(albums or "[]"), appearsOn=appears_on,
+            document.update(listeners=listeners, albums=json.loads(albums or "[]"), appearsOn=appears_on,
                             topTracks=json.loads(tracks or "[]"), similar=json.loads(similar or "[]"))
             publisher.add(f"artist/{mbid}", document, old_ids)
             count += 1
@@ -514,26 +517,26 @@ def album_document(album: dict, names: dict[str, str]) -> dict:
 def publish_albums(publisher: Publisher, only: set[str] | None) -> None:
     con = connect()
     cursor = con.execute("""
-        SELECT d.rg::VARCHAR, d.doc, d.aliases, coalesce(s.listens, 0), coalesce(s.listeners, 0)
+        SELECT d.rg::VARCHAR, d.doc, d.aliases, shown(s.listeners)
         FROM album_docs d LEFT JOIN album_stats s ON s.rg = d.rg
-        WHERE d.dirty OR d.listens IS DISTINCT FROM coalesce(s.listens, 0) OR d.listeners IS DISTINCT FROM coalesce(s.listeners, 0)
+        WHERE d.dirty OR d.listeners IS DISTINCT FROM shown(s.listeners)
     """)
-    done: list[tuple[str, int, int]] = []
+    done: list[tuple[str, int]] = []
     while rows := cursor.fetchmany(5000):
-        for rg, doc, aliases, listens, listeners in rows:
+        for rg, doc, aliases, listeners in rows:
             if only is not None and rg not in only:
                 continue
             document = json.loads(doc)
-            document.update(listens=listens, listeners=listeners)
+            document["listeners"] = listeners
             publisher.add(f"album/{rg}", document, aliases)
-            done.append((rg, listens, listeners))
+            done.append((rg, listeners))
         log(f"albums: {len(done)} written, {publisher.uploaded} uploads")
     publisher.flush()
     if not publisher.dry_run and done:
-        con.execute("CREATE OR REPLACE TEMP TABLE done (rg VARCHAR, listens BIGINT, listeners BIGINT)")
-        con.executemany("INSERT INTO done VALUES (?, ?, ?)", done)
+        con.execute("CREATE OR REPLACE TEMP TABLE done (rg VARCHAR, listeners BIGINT)")
+        con.executemany("INSERT INTO done VALUES (?, ?)", done)
         con.execute("""
-            UPDATE album_docs SET listens = done.listens, listeners = done.listeners, dirty = false
+            UPDATE album_docs SET listeners = done.listeners, dirty = false
             FROM done WHERE album_docs.rg::VARCHAR = done.rg
         """)
     con.close()
@@ -542,7 +545,7 @@ def publish_albums(publisher: Publisher, only: set[str] | None) -> None:
 def publish_genres(publisher: Publisher) -> None:
     con = connect()
     rows = con.execute(f"""
-        SELECT genre, to_json(list(struct_pack(id := id, name := name, image := image, listeners := listeners) ORDER BY rank))
+        SELECT genre, to_json(list(struct_pack(id := id, name := name, image := image, listeners := shown(listeners)) ORDER BY rank))
         FROM (
             SELECT genre, c.id, c.name, c.image, coalesce(s.listeners, 0) AS listeners,
                    row_number() OVER (PARTITION BY genre ORDER BY coalesce(s.listeners, 0) DESC, c.id) AS rank

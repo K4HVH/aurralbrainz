@@ -9,11 +9,11 @@ All JSON, gzip-encoded, under `v1/`.
 | Path | Contents |
 |---|---|
 | `v1/artist/<mbid>` | Profile, albums (bootleg-only albums left out), appears-on (100), top tracks (20), similar artists (30), listeners |
-| `v1/album/<mbid>` | Release group with every release and track, per-track artist credits, listens and listeners |
+| `v1/album/<mbid>` | Release group with every release and track, per-track artist credits, listeners |
 | `v1/genre/<slug>` | Top 200 artists in the genre by listeners |
 | `v1/genres` | Genre index |
 
-Merged MBIDs get a copy of the current file. Listener and listen counts keep two significant figures, so a file only changes when its numbers move. Every list has a fixed order, so the same data always builds the same bytes.
+Merged MBIDs get a copy of the current file. Listener counts show one significant figure and lists sort on two, so a file only changes when its popularity really moves. Every list has a fixed order, so the same data always builds the same bytes.
 
 Search lives in `search/`, a Cloudflare Worker on `data.aurral.org/search/*`.
 
