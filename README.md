@@ -21,7 +21,7 @@ Search lives in `search/`, a Cloudflare Worker on `data.aurral.org/search/*`.
 
 1. **Mirror.** A MusicBrainz database-only mirror from [musicbrainz-docker](https://github.com/metabrainz/musicbrainz-docker), replicated daily.
 2. **Export.** `aurral_data/export.py` reads artists and release groups from the mirror as JSON lines: everything (`all`), what changed (`since <ISO time>`), or IDs on stdin.
-3. **ListenBrainz.** `listenbrainz/reduce_artists.py` and `reduce_tracks.py` reduce the monthly full dump to per-user artist, recording and release counts.
+3. **ListenBrainz.** `listenbrainz/reduce_artists.py` and `reduce_tracks.py` reduce one full dump, then each daily incremental, to per-user artist, recording and release counts.
 4. **Similarity.** `similarity/mb_features.sql` exports MusicBrainz relationships, `top_users.py` keeps each user's top 1,000 artists, and `similarity/build.py` scores candidates with the LightGBM model in `similarity/model` and writes `similar.parquet`.
 5. **Build.** `aurral_data/build.py` keeps a DuckDB store. `ingest` upserts the entities an export carries, `stats` refreshes popularity, and `artists`, `albums` and `genres` upload only files whose content changed. `enrich` seeds bios and images, which later builds reapply.
 
