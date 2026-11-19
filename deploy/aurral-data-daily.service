@@ -1,0 +1,9 @@
+[Unit]
+Description=Update data.aurral.org from MusicBrainz and ListenBrainz
+After=docker.service
+
+[Service]
+Type=oneshot
+Nice=10
+IOSchedulingClass=idle
+ExecStart=/bin/sh /opt/aurral-data/deploy/daily.sh

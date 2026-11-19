@@ -10,6 +10,7 @@ import asyncpg
 SQL = Path(__file__).resolve().parent / "sql"
 BATCH = int(os.environ.get("BATCH", "100"))
 CAA_TYPES = {"Front": "Cover", "Medium": "Disc"}
+DSN = os.environ.get("MUSICBRAINZ_DSN", "postgresql://musicbrainz:musicbrainz@127.0.0.1:5432/musicbrainz_db")
 
 
 def query(name: str) -> str:
@@ -91,7 +92,12 @@ async def ids_for(db: asyncpg.Pool, kind: str, mode: str, since: str | None) -> 
 async def main() -> None:
     kind = sys.argv[1]
     mode = sys.argv[2] if len(sys.argv) > 2 else "stdin"
-    async with asyncpg.create_pool(os.environ.get("MUSICBRAINZ_DSN", "postgresql://musicbrainz:musicbrainz@127.0.0.1:5432/musicbrainz_db"),
+    if kind == "watermark":
+        connection = await asyncpg.connect(DSN)
+        print((await connection.fetchval("SELECT last_replication_date FROM replication_control")).isoformat())
+        await connection.close()
+        return
+    async with asyncpg.create_pool(DSN,
                                    min_size=1, max_size=2, command_timeout=600) as db:
         ids = await ids_for(db, kind, mode, sys.argv[3] if len(sys.argv) > 3 else None)
         print(f"exporting {len(ids)} {kind}s", file=sys.stderr, flush=True)

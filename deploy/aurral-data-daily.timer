@@ -1,0 +1,9 @@
+[Unit]
+Description=Daily data.aurral.org update, after the 03:00 MusicBrainz replication
+
+[Timer]
+OnCalendar=*-*-* 05:00:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

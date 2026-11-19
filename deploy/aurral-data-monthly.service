@@ -1,0 +1,8 @@
+[Unit]
+Description=Rebuild similar artists for data.aurral.org
+
+[Service]
+Type=oneshot
+Nice=10
+IOSchedulingClass=idle
+ExecStart=/bin/sh /opt/aurral-data/deploy/monthly.sh

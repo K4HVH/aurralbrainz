@@ -170,9 +170,52 @@ class Writer:
         self.file.close()
 
 
-def extract(artists_file: Path, albums_file: Path) -> None:
-    out = {name: Writer(work / f"{name}.jsonl") for name in
-           ("summaries", "releases", "credits", "recordings", "core", "artist_albums")}
+SCHEMAS = {
+    "core": ("id", {"id": "UUID", "name": "VARCHAR", "image": "VARCHAR", "genres": "VARCHAR[]", "doc": "VARCHAR"}),
+    "artist_albums": ("artist", {"artist": "UUID", "rg": "UUID"}),
+    "summaries": ("rg", {"rg": "UUID", "title": "VARCHAR", "type": "VARCHAR", "secondaryTypes": "VARCHAR[]",
+                         "releaseStatuses": "VARCHAR[]", "firstReleaseDate": "VARCHAR",
+                         "rating": "STRUCT(count BIGINT, value DOUBLE)", "cover": "VARCHAR", "trackCount": "BIGINT",
+                         "artistIds": "UUID[]", "bootlegOnly": "BOOLEAN"}),
+    "releases": ("rg", {"release": "UUID", "rg": "UUID"}),
+    "credits": ("rg", {"artist": "UUID", "rg": "UUID"}),
+    "recordings": ("rg", {"recording": "UUID", "title": "VARCHAR", "rg": "UUID", "durationMs": "BIGINT",
+                          "artist": "UUID", "official": "BOOLEAN"}),
+    "album_docs": ("rg", {"rg": "UUID", "doc": "VARCHAR", "aliases": "VARCHAR[]"}),
+}
+EXTRA_COLUMNS = {"album_docs": ', "listens" BIGINT, "listeners" BIGINT, "dirty" BOOLEAN DEFAULT true'}
+ARTIST_TABLES = ("core", "artist_albums")
+ALBUM_TABLES = ("summaries", "releases", "credits", "recordings", "album_docs")
+
+
+def stage_artists(artists_file: Path, out: dict[str, Writer]) -> list[str]:
+    merged: list[str] = []
+    count = 0
+    for artist in records(artists_file):
+        artist_images = images(artist.get("images"))
+        core = {
+            "id": artist["id"], "name": clean(artist.get("artistname")),
+            "sortName": clean(artist.get("sortname") or artist.get("artistname")),
+            "type": clean(artist.get("type")) or None, "status": clean(artist.get("status")) or None,
+            "disambiguation": clean(artist.get("disambiguation")), "overview": clean(artist.get("overview")),
+            "genres": clean_list(artist.get("genres")), "aliases": clean_list(artist.get("artistaliases")),
+            "images": artist_images, "links": links(artist.get("links")), "rating": rating(artist.get("rating")),
+            "oldIds": clean_list(artist.get("oldids")),
+        }
+        merged.extend(core["oldIds"])
+        out["core"].write({"id": artist["id"], "name": core["name"], "image": best_artist_image(artist_images),
+                           "genres": core["genres"], "doc": json.dumps(core, ensure_ascii=False)})
+        for entry in artist.get("Albums") or []:
+            out["artist_albums"].write({"artist": artist["id"], "rg": entry["Id"]})
+        count += 1
+        if count % 500_000 == 0:
+            log(f"ingest: {count} artists")
+    log(f"ingest: {count} artists")
+    return merged
+
+
+def stage_albums(albums_file: Path, out: dict[str, Writer], names: dict[str, str]) -> list[str]:
+    merged: list[str] = []
     count = 0
     for album in records(albums_file):
         statuses = sorted({clean(r.get("status")) for r in album.get("releases") or [] if clean(r.get("status"))})
@@ -203,41 +246,50 @@ def extract(artists_file: Path, albums_file: Path) -> None:
                         "durationMs": track.get("durationms"), "artist": clean(track.get("artistid")) or None,
                         "official": clean(release.get("status")) == "Official",
                     })
-        for artist in credited - set(artist_ids):
+        for artist in sorted(credited - set(artist_ids)):
             out["credits"].write({"artist": artist, "rg": album["id"]})
+        aliases = clean_list(album.get("oldids"))
+        merged.extend(aliases)
+        out["album_docs"].write({"rg": album["id"], "doc": json.dumps(album_document(album, names), ensure_ascii=False),
+                                 "aliases": aliases})
         count += 1
         if count % 500_000 == 0:
-            log(f"extract: {count} albums")
-    log(f"extract: {count} albums")
-    count = 0
-    for artist in records(artists_file):
-        artist_images = images(artist.get("images"))
-        core = {
-            "id": artist["id"], "name": clean(artist.get("artistname")),
-            "sortName": clean(artist.get("sortname") or artist.get("artistname")),
-            "type": clean(artist.get("type")) or None, "status": clean(artist.get("status")) or None,
-            "disambiguation": clean(artist.get("disambiguation")), "overview": clean(artist.get("overview")),
-            "genres": clean_list(artist.get("genres")), "aliases": clean_list(artist.get("artistaliases")),
-            "images": artist_images, "links": links(artist.get("links")), "rating": rating(artist.get("rating")),
-            "oldIds": clean_list(artist.get("oldids")),
-        }
-        out["core"].write({"id": artist["id"], "name": core["name"], "image": best_artist_image(artist_images),
-                           "genres": core["genres"], "doc": json.dumps(core, ensure_ascii=False)})
-        for entry in artist.get("Albums") or []:
-            out["artist_albums"].write({"artist": artist["id"], "rg": entry["Id"]})
-        count += 1
-        if count % 500_000 == 0:
-            log(f"extract: {count} artists")
-    log(f"extract: {count} artists")
+            log(f"ingest: {count} albums")
+    log(f"ingest: {count} albums")
+    return merged
+
+
+def upsert(con: duckdb.DuckDBPyConnection, tables: tuple[str, ...], merged: list[str]) -> None:
+    for name in tables:
+        key, columns = SCHEMAS[name]
+        spec = ", ".join(f'"{column}" {kind}' for column, kind in columns.items())
+        con.execute(f"CREATE TABLE IF NOT EXISTS {name} ({spec}{EXTRA_COLUMNS.get(name, '')})")
+        listed = "{" + ", ".join(f"'{column}': '{kind}'" for column, kind in columns.items()) + "}"
+        con.execute(f"CREATE OR REPLACE TEMP TABLE staged AS SELECT DISTINCT * FROM read_json('{work / name}.jsonl', format='newline_delimited', columns={listed})")
+        con.execute(f"DELETE FROM {name} WHERE {key} IN (SELECT {key} FROM staged)")
+        con.execute(f"DELETE FROM {name} WHERE {key}::VARCHAR IN (SELECT unnest(?::VARCHAR[]))", [merged])
+        con.execute(f"INSERT INTO {name} BY NAME SELECT * FROM staged")
+        log(f"ingest: {name} has {con.execute(f'SELECT count(*) FROM {name}').fetchone()[0]} rows")
+
+
+def ingest(artists_file: Path, albums_file: Path) -> None:
+    con = connect()
+    out = {name: Writer(work / f"{name}.jsonl") for name in ARTIST_TABLES}
+    merged = stage_artists(artists_file, out)
     for writer in out.values():
         writer.close()
+    upsert(con, ARTIST_TABLES, merged)
+    names = dict(con.execute("SELECT id::VARCHAR, name FROM core").fetchall())
+    out = {name: Writer(work / f"{name}.jsonl") for name in ALBUM_TABLES}
+    merged = stage_albums(albums_file, out, names)
+    for writer in out.values():
+        writer.close()
+    upsert(con, ALBUM_TABLES, merged)
+    con.close()
 
 
 def stats(lab: Path) -> None:
     con = connect()
-    for name in ("summaries", "releases", "credits", "recordings", "core", "artist_albums"):
-        con.execute(f"CREATE OR REPLACE TABLE {name} AS SELECT DISTINCT * FROM read_json('{work / name}.jsonl', format='newline_delimited')")
-        log(f"stats: loaded {name}")
     con.execute(f"""
         CREATE OR REPLACE MACRO bucket(x) AS CASE WHEN x < {10 ** SIGNIFICANT_DIGITS} THEN x
             ELSE (x // (10 ** (floor(log10(x)) - {SIGNIFICANT_DIGITS - 1}))::BIGINT) * (10 ** (floor(log10(x)) - {SIGNIFICANT_DIGITS - 1}))::BIGINT END
@@ -409,7 +461,7 @@ def publish_artists(publisher: Publisher, only: set[str] | None) -> None:
     con.close()
 
 
-def album_document(album: dict, stats: tuple | None, names: dict[str, str]) -> dict:
+def album_document(album: dict, names: dict[str, str]) -> dict:
     artists = [{"id": a["id"], "name": clean(a.get("artistname")), "sortName": clean(a.get("sortname") or a.get("artistname")),
                 "aliases": clean_list(a.get("artistaliases")), "disambiguation": clean(a.get("disambiguation"))}
                for a in album.get("artists") or []]
@@ -449,25 +501,35 @@ def album_document(album: dict, stats: tuple | None, names: dict[str, str]) -> d
         "aliases": clean_list(album.get("aliases")), "overview": clean(album.get("overview")),
         "images": album_images, "cover": album_cover(album_images), "links": links(album.get("links")),
         "releases": releases, "rating": rating(album.get("rating")),
-        "listens": stats[0] if stats else 0, "listeners": stats[1] if stats else 0,
     }
 
 
-def publish_albums(publisher: Publisher, albums_file: Path, only: set[str] | None) -> None:
+def publish_albums(publisher: Publisher, only: set[str] | None) -> None:
     con = connect()
-    album_stats = {rg: (listens, listeners) for rg, listens, listeners in con.execute("SELECT rg::VARCHAR, listens, listeners FROM album_stats").fetchall()}
-    names = dict(con.execute("SELECT id::VARCHAR, name FROM core").fetchall())
-    con.close()
-    count = 0
-    for album in records(albums_file):
-        if only is not None and album["id"] not in only:
-            continue
-        publisher.add(f"album/{album['id']}", album_document(album, album_stats.get(album["id"]), names), album.get("oldids") or [])
-        count += 1
-        if count % 100_000 == 0:
-            log(f"albums: {count} written, {publisher.uploaded} uploads")
+    cursor = con.execute("""
+        SELECT d.rg::VARCHAR, d.doc, d.aliases, coalesce(s.listens, 0), coalesce(s.listeners, 0)
+        FROM album_docs d LEFT JOIN album_stats s ON s.rg = d.rg
+        WHERE d.dirty OR d.listens IS DISTINCT FROM coalesce(s.listens, 0) OR d.listeners IS DISTINCT FROM coalesce(s.listeners, 0)
+    """)
+    done: list[tuple[str, int, int]] = []
+    while rows := cursor.fetchmany(5000):
+        for rg, doc, aliases, listens, listeners in rows:
+            if only is not None and rg not in only:
+                continue
+            document = json.loads(doc)
+            document.update(listens=listens, listeners=listeners)
+            publisher.add(f"album/{rg}", document, aliases)
+            done.append((rg, listens, listeners))
+        log(f"albums: {len(done)} written, {publisher.uploaded} uploads")
     publisher.flush()
-    log(f"albums: {count} written, {publisher.uploaded} uploads")
+    if not publisher.dry_run and done:
+        con.execute("CREATE OR REPLACE TEMP TABLE done (rg VARCHAR, listens BIGINT, listeners BIGINT)")
+        con.executemany("INSERT INTO done VALUES (?, ?, ?)", done)
+        con.execute("""
+            UPDATE album_docs SET listens = done.listens, listeners = done.listeners, dirty = false
+            FROM done WHERE album_docs.rg::VARCHAR = done.rg
+        """)
+    con.close()
 
 
 def publish_genres(publisher: Publisher) -> None:
@@ -502,13 +564,13 @@ if __name__ == "__main__":
     if stage == "enrich":
         for path in sys.argv[2:]:
             log(f"enrich: {path}: {Enrichment().seed(Path(path))} entries")
-    elif stage == "extract":
-        extract(Path(sys.argv[2]), Path(sys.argv[3]))
+    elif stage == "ingest":
+        ingest(Path(sys.argv[2]), Path(sys.argv[3]))
     elif stage == "stats":
         stats(Path(sys.argv[2]))
     elif stage == "artists":
         publish_artists(Publisher(dry_run), only)
     elif stage == "albums":
-        publish_albums(Publisher(dry_run), Path(sys.argv[2]), only)
+        publish_albums(Publisher(dry_run), only)
     elif stage == "genres":
         publish_genres(Publisher(dry_run))
