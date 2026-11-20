@@ -284,10 +284,12 @@ def upsert(con: duckdb.DuckDBPyConnection, tables: tuple[str, ...], merged: list
         spec = ", ".join(f'"{column}" {kind}' for column, kind in columns.items())
         con.execute(f"CREATE TABLE IF NOT EXISTS {name} ({spec}{EXTRA_COLUMNS.get(name, '')})")
         listed = "{" + ", ".join(f"'{column}': '{kind}'" for column, kind in columns.items()) + "}"
-        con.execute(f"CREATE OR REPLACE TEMP TABLE staged AS SELECT DISTINCT * FROM read_json('{work / name}.jsonl', format='newline_delimited', columns={listed}, maximum_object_size=1073741824)")
+        con.execute(f"CREATE OR REPLACE TABLE staged AS SELECT * FROM read_json('{work / name}.jsonl', format='newline_delimited', columns={listed}, maximum_object_size=1073741824)")
         con.execute(f"DELETE FROM {name} WHERE {key} IN (SELECT {key} FROM staged)")
         con.execute(f"DELETE FROM {name} WHERE {key}::VARCHAR IN (SELECT unnest(?::VARCHAR[]))", [merged])
         con.execute(f"INSERT INTO {name} BY NAME SELECT * FROM staged")
+        con.execute("DROP TABLE staged")
+        (work / f"{name}.jsonl").unlink()
         log(f"ingest: {name} has {con.execute(f'SELECT count(*) FROM {name}').fetchone()[0]} rows")
 
 
