@@ -1,3 +1,4 @@
+import os
 import shutil
 import sys
 import tarfile
@@ -13,8 +14,8 @@ for sub in ("user_artist", "names", "tmp"):
     (out_dir / sub).mkdir(parents=True, exist_ok=True)
 
 con = duckdb.connect()
-con.execute("SET memory_limit='6GB'")
-con.execute("SET threads=4")
+con.execute(f"SET memory_limit='{os.environ.get('DUCKDB_MEMORY', '7GB')}'")
+con.execute(f"SET threads={os.environ.get('DUCKDB_THREADS', '4')}")
 con.execute(f"SET temp_directory='{tmp}'")
 
 

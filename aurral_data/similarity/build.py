@@ -28,8 +28,8 @@ def log(message: str) -> None:
 
 
 con = duckdb.connect()
-con.execute(f"SET memory_limit='{os.environ.get('DUCKDB_MEMORY', '12GB')}'")
-con.execute("SET threads=8")
+con.execute(f"SET memory_limit='{os.environ.get('DUCKDB_MEMORY', '7GB')}'")
+con.execute(f"SET threads={os.environ.get('DUCKDB_THREADS', '4')}")
 con.execute(f"SET temp_directory='{os.environ.get('DUCKDB_TEMP', lab / 'tmp')}'")
 con.execute("SET preserve_insertion_order=false")
 con.execute(f"CREATE TABLE ua AS SELECT user_id, mbid, r, ln(1 + w) AS lw FROM read_parquet('{lab}/reduced/top_1000/*.parquet')")

@@ -11,8 +11,8 @@ buckets = reduced / "buckets"
 top_dir = reduced / "top_1000"
 top_dir.mkdir(parents=True, exist_ok=True)
 con = duckdb.connect()
-con.execute(f"SET memory_limit='{os.environ.get('DUCKDB_MEMORY', '8GB')}'")
-con.execute("SET threads=4")
+con.execute(f"SET memory_limit='{os.environ.get('DUCKDB_MEMORY', '7GB')}'")
+con.execute(f"SET threads={os.environ.get('DUCKDB_THREADS', '4')}")
 con.execute(f"SET temp_directory='{reduced / 'tmp'}'")
 if not (buckets / "DONE").exists():
     con.execute(f"""

@@ -45,8 +45,8 @@ def log(message: str) -> None:
 
 def connect() -> duckdb.DuckDBPyConnection:
     con = duckdb.connect(str(work / "build.duckdb"))
-    con.execute(f"SET memory_limit='{os.environ.get('DUCKDB_MEMORY', '12GB')}'")
-    con.execute(f"SET threads={os.environ.get('DUCKDB_THREADS', '6')}")
+    con.execute(f"SET memory_limit='{os.environ.get('DUCKDB_MEMORY', '7GB')}'")
+    con.execute(f"SET threads={os.environ.get('DUCKDB_THREADS', '4')}")
     con.execute(f"SET temp_directory='{work / 'tmp'}'")
     con.execute("SET preserve_insertion_order=false")
     con.execute("""
