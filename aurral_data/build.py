@@ -488,7 +488,7 @@ def album_document(album: dict, names: dict[str, str]) -> dict:
                for a in album.get("artists") or []]
     primary = clean(album.get("artistid"))
     artists.sort(key=lambda a: (a["id"] != primary, a["name"].lower(), a["id"]))
-    known = {a["id"]: a["name"] for a in artists} | names
+    local = {a["id"]: a["name"] for a in artists}
     album_images = images(album.get("images"))
     releases = []
     for release in sorted(album.get("releases") or [], key=lambda r: (release_date(r.get("releasedate")) or "9999", r["id"])):
@@ -502,7 +502,7 @@ def album_document(album: dict, names: dict[str, str]) -> dict:
                 "artistId": clean(track.get("artistid")) or None,
             }
             credits = track.get("credits") or []
-            plain = len(credits) == 1 and credits[0]["id"] == entry["artistId"] and credits[0]["name"] == known.get(entry["artistId"])
+            plain = len(credits) == 1 and credits[0]["id"] == entry["artistId"] and credits[0]["name"] == local.get(entry["artistId"], names.get(entry["artistId"]))
             if credits and not plain:
                 entry["credits"] = credits
             tracks.append(entry)
