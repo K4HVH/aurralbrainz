@@ -502,7 +502,7 @@ def album_document(album: dict, names: dict[str, str]) -> dict:
                 "artistId": clean(track.get("artistid")) or None,
             }
             credits = track.get("credits") or []
-            plain = len(credits) == 1 and credits[0]["id"] == entry["artistId"] and credits[0]["name"] == local.get(entry["artistId"], names.get(entry["artistId"]))
+            plain = len(credits) == 1 and credits[0]["id"] == entry["artistId"] and credits[0]["name"] == names.get(entry["artistId"], local.get(entry["artistId"]))
             if credits and not plain:
                 entry["credits"] = credits
             tracks.append(entry)
