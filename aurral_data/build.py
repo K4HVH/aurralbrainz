@@ -194,6 +194,15 @@ SCHEMAS = {
 }
 EXTRA_COLUMNS = {"album_docs": ', "listeners" BIGINT, "dirty" BOOLEAN DEFAULT true'}
 ARTIST_TABLES = ("core", "artist_albums")
+PLACEHOLDER_ARTISTS = {
+    "f731ccc4-e22a-43af-a747-64213329e088",
+    "33cf029c-63b0-41a0-9855-be2a3665fb3b",
+    "314e1c25-dde7-4e4d-b2f4-0a7b9f7c56dc",
+    "eec63d3c-3b81-4ad4-b1e4-7c147d4d2b61",
+    "9be7f096-97ec-4615-8957-8d40b5dcbc41",
+    "125ec42a-7229-4250-afc5-e057484327fe",
+    "89ad4ac3-39f7-470e-963a-56509c546377",
+}
 ALBUM_TABLES = ("summaries", "releases", "credits", "recordings", "album_docs")
 
 
@@ -214,7 +223,7 @@ def stage_artists(artists_file: Path, out: dict[str, Writer]) -> list[str]:
         merged.extend(core["oldIds"])
         out["core"].write({"id": artist["id"], "name": core["name"], "image": best_artist_image(artist_images),
                            "genres": core["genres"], "doc": json.dumps(core, ensure_ascii=False)})
-        for entry in artist.get("Albums") or []:
+        for entry in [] if artist["id"] in PLACEHOLDER_ARTISTS else artist.get("Albums") or []:
             out["artist_albums"].write({"artist": artist["id"], "rg": entry["Id"]})
         count += 1
         if count % 500_000 == 0:
