@@ -329,9 +329,11 @@ def stats(lab: Path) -> None:
     con = connect()
     counted(con, "recording_stats", "recording",
             f"SELECT mbid AS key, user_id FROM read_parquet('{root / 'lb' / 'recording'}/*.parquet')")
+    con.execute("SET disabled_optimizers='build_side_probe_side'")
     counted(con, "album_stats", "rg",
             f"SELECT r.rg::VARCHAR AS key, l.user_id FROM read_parquet('{root / 'lb' / 'release'}/*.parquet') l "
             "JOIN releases r ON r.release::VARCHAR = l.mbid")
+    con.execute("RESET disabled_optimizers")
     counted(con, "artist_stats", "artist",
             f"SELECT mbid AS key, user_id FROM read_parquet('{lab / 'reduced' / 'user_artist'}/*.parquet')")
     con.execute(f"""
