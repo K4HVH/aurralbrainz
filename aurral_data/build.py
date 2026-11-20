@@ -76,9 +76,9 @@ class Enrichment:
         if kind == "artist":
             entity["images"] = entity.get("images") or saved
         else:
-            kinds = {image["CoverType"] for image in saved}
             caa = [image for image in entity.get("images") or [] if is_caa(image.get("Url") or "")]
-            entity["images"] = saved + [image for image in caa if image["CoverType"] not in kinds]
+            kinds = {image["CoverType"] for image in caa}
+            entity["images"] = caa + [image for image in saved if image["CoverType"] not in kinds]
         return entity
 
     def seed(self, path: Path) -> int:
@@ -436,8 +436,17 @@ class Publisher:
         key, _, body = item
         if self.dry_run:
             return
-        self.s3.put_object(Bucket=os.environ["R2_BUCKET"], Key=key, Body=body, ContentEncoding="gzip",
-                           ContentType="application/json; charset=utf-8", CacheControl=CACHE_CONTROL)
+        from botocore.exceptions import ClientError
+        for attempt in range(8):
+            try:
+                self.s3.put_object(Bucket=os.environ["R2_BUCKET"], Key=key, Body=body, ContentEncoding="gzip",
+                                   ContentType="application/json; charset=utf-8", CacheControl=CACHE_CONTROL)
+                return
+            except ClientError as error:
+                status = error.response["ResponseMetadata"].get("HTTPStatusCode", 0)
+                if attempt == 7 or status != 429 and status < 500:
+                    raise
+                time.sleep(min(300, 5 * 2 ** attempt))
 
     def flush(self) -> None:
         if not self.pending:
