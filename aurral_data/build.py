@@ -318,8 +318,8 @@ def counted(con: duckdb.DuckDBPyConnection, table: str, key: str, source: str) -
         if (parts / f"part={part}").exists():
             con.execute(f"""
                 INSERT INTO {table}
-                SELECT key::UUID, ranked(count(DISTINCT user_id)::BIGINT)
-                FROM read_parquet('{parts}/part={part}/*.parquet') GROUP BY key
+                SELECT TRY_CAST(key AS UUID) AS id, ranked(count(DISTINCT user_id)::BIGINT)
+                FROM read_parquet('{parts}/part={part}/*.parquet') GROUP BY id HAVING id IS NOT NULL
             """)
     shutil.rmtree(parts)
     log(f"stats: {table} has {con.execute(f'SELECT count(*) FROM {table}').fetchone()[0]} rows")
@@ -328,14 +328,12 @@ def counted(con: duckdb.DuckDBPyConnection, table: str, key: str, source: str) -
 def stats(lab: Path) -> None:
     con = connect()
     counted(con, "recording_stats", "recording",
-            f"SELECT mbid AS key, user_id FROM read_parquet('{root / 'lb' / 'recording'}/*.parquet') "
-            "WHERE mbid IN (SELECT recording::VARCHAR FROM recordings)")
+            f"SELECT mbid AS key, user_id FROM read_parquet('{root / 'lb' / 'recording'}/*.parquet')")
     counted(con, "album_stats", "rg",
             f"SELECT r.rg::VARCHAR AS key, l.user_id FROM read_parquet('{root / 'lb' / 'release'}/*.parquet') l "
             "JOIN releases r ON r.release::VARCHAR = l.mbid")
     counted(con, "artist_stats", "artist",
-            f"SELECT mbid AS key, user_id FROM read_parquet('{lab / 'reduced' / 'user_artist'}/*.parquet') "
-            "WHERE mbid IN (SELECT id::VARCHAR FROM core)")
+            f"SELECT mbid AS key, user_id FROM read_parquet('{lab / 'reduced' / 'user_artist'}/*.parquet')")
     con.execute(f"""
         CREATE OR REPLACE TABLE neighbours AS
         SELECT artist::UUID AS artist, rank, "similar"::UUID AS "similar", name, score
