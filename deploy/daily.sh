@@ -28,6 +28,7 @@ watermark=$("$PY" "$REPO/aurral_data/export.py" watermark)
 "$PY" "$REPO/aurral_data/export.py" artist since "$since" > exports/artists.jsonl
 "$PY" "$REPO/aurral_data/export.py" album since "$since" > exports/albums.jsonl
 "$PY" "$REPO/aurral_data/build.py" ingest exports/artists.jsonl exports/albums.jsonl
+"$PY" "$REPO/aurral_data/wikidata_images.py"
 month=$(date -u +%Y-%m)
 if [ "$(cat state/stats-month 2>/dev/null)" != "$month" ]; then
   sh "$REPO/deploy/monthly.sh"

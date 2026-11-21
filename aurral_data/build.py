@@ -265,7 +265,7 @@ def stage_albums(albums_file: Path, out: dict[str, Writer], names: dict[str, str
                         "durationMs": track.get("durationms"), "artist": clean(track.get("artistid")) or None,
                         "official": clean(release.get("status")) == "Official",
                     })
-        for artist in sorted(credited - set(artist_ids)):
+        for artist in sorted(credited):
             out["credits"].write({"artist": artist, "rg": album["id"]})
         aliases = clean_list(album.get("oldids"))
         merged.extend(aliases)
