@@ -44,7 +44,7 @@ admin/configure add replication-token replication-cron
 docker compose up -d
 ```
 
-Then `apt install libgomp1` (LightGBM needs it), a Python virtualenv with this project's dependencies, and an R2 or S3 bucket in `R2_ENDPOINT`, `R2_BUCKET`, `R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY`. `DRY_RUN=1` builds without uploading and writes samples and content hashes to the work directory.
+Then `apt install libgomp1` (LightGBM needs it), a Python virtualenv with this project's dependencies, and an R2 or S3 bucket in `R2_ENDPOINT`, `R2_BUCKET`, `R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY`. The build store lives in `WORK` (default `/var/lib/aurral-data`); keep it on an SSD, since a full build reads it at random. `DRY_RUN=1` builds without uploading and writes samples and content hashes to the work directory.
 
 ## Credits
 

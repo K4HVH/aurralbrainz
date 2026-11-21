@@ -5,10 +5,10 @@ LAB=${LAB:-/srv/similarity-lab}
 REPO=${REPO:-/opt/aurral-data}
 PY=${PY:-/opt/aurral-data-venv/bin/python}
 LB=https://data.metabrainz.org/pub/musicbrainz/listenbrainz/incremental
-export DATA_DIR WORK="$DATA_DIR/store"
+export DATA_DIR WORK=${WORK:-/var/lib/aurral-data}
 set -a; . "$DATA_DIR/.r2"; set +a
 cd "$DATA_DIR"
-mkdir -p state exports lb-incr
+mkdir -p "$WORK" state exports lb-incr
 
 for dump in $(curl -fsS -A aurral-data "$LB/" | grep -oE 'listenbrainz-dump-[0-9]+-[0-9]+-[0-9]+-incremental' | sort -u); do
   [ -e "lb-incr/$dump.done" ] && continue
