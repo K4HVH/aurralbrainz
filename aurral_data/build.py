@@ -403,7 +403,7 @@ def artist_pieces(con: duckdb.DuckDBPyConnection) -> None:
 class Publisher:
     def __init__(self, dry_run: bool):
         self.dry_run = dry_run
-        self.state = sqlite3.connect(work / "published.db" if dry_run else root / "published.db")
+        self.state = sqlite3.connect(work / ("dry-run.db" if dry_run else "published.db"))
         self.state.execute("CREATE TABLE IF NOT EXISTS files (key TEXT PRIMARY KEY, hash TEXT NOT NULL)")
         self.pool = ThreadPoolExecutor(48)
         self.pending: list[tuple[str, str, bytes]] = []
