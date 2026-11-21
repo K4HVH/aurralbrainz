@@ -1,0 +1,622 @@
+import hashlib
+import json
+import os
+import sqlite3
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+from search_index import (
+    ALBUMS_SCHEMA,
+    ARTISTS_SCHEMA,
+    MAX_ALIASES,
+    MAX_GENRES,
+    TRACK_MIN_LISTENERS,
+    TRACKS_SCHEMA,
+    connect_duckdb,
+    fold_key,
+    folded_tokens,
+    log,
+)
+
+root = Path(os.environ.get("DATA_DIR", Path(__file__).resolve().parent))
+work = Path(os.environ.get("WORK", root / "work"))
+STATE_DB = Path(os.environ.get("SEARCH_STATE_DB", work / "search-state.db"))
+SEED_CHUNK_ROWS = int(os.environ.get("D1_SEED_CHUNK_ROWS", "150000"))
+FTS_CHUNK_ROWS = int(os.environ.get("D1_FTS_CHUNK_ROWS", "250000"))
+ROWS_PER_INSERT = 40
+
+TABLES = {
+    "artists": {
+        "env_id": "D1_ARTISTS_ID",
+        "schema": ARTISTS_SCHEMA,
+        "columns": (
+            "rowid",
+            "id",
+            "name",
+            "name_key",
+            "sort_name",
+            "type",
+            "disambiguation",
+            "genres",
+            "aliases",
+            "folded",
+            "image",
+            "listeners",
+        ),
+        "fts_cols": ("name", "aliases", "folded"),
+        "index_sql": "CREATE INDEX IF NOT EXISTS idx_artists_name_key ON artists(name_key, rowid);",
+        "fts_sql": """
+CREATE VIRTUAL TABLE IF NOT EXISTS artists_fts USING fts5(
+    name,
+    aliases,
+    folded,
+    content='artists',
+    content_rowid='rowid',
+    tokenize='unicode61 remove_diacritics 2'
+);
+""",
+        "triggers_sql": """
+CREATE TRIGGER IF NOT EXISTS artists_ai AFTER INSERT ON artists BEGIN
+    INSERT INTO artists_fts(rowid, name, aliases, folded)
+    VALUES (new.rowid, new.name, new.aliases, new.folded);
+END;
+CREATE TRIGGER IF NOT EXISTS artists_ad AFTER DELETE ON artists BEGIN
+    INSERT INTO artists_fts(artists_fts, rowid, name, aliases, folded)
+    VALUES ('delete', old.rowid, old.name, old.aliases, old.folded);
+END;
+CREATE TRIGGER IF NOT EXISTS artists_au AFTER UPDATE OF name, aliases, folded ON artists BEGIN
+    INSERT INTO artists_fts(artists_fts, rowid, name, aliases, folded)
+    VALUES ('delete', old.rowid, old.name, old.aliases, old.folded);
+    INSERT INTO artists_fts(rowid, name, aliases, folded)
+    VALUES (new.rowid, new.name, new.aliases, new.folded);
+END;
+""",
+    },
+    "albums": {
+        "env_id": "D1_ALBUMS_ID",
+        "schema": ALBUMS_SCHEMA,
+        "columns": (
+            "rowid",
+            "id",
+            "title",
+            "title_key",
+            "artist_id",
+            "artist_name",
+            "type",
+            "secondary_types",
+            "release_date",
+            "cover",
+            "folded",
+            "listeners",
+        ),
+        "fts_cols": ("title", "artist_name", "folded"),
+        "index_sql": "CREATE INDEX IF NOT EXISTS idx_albums_title_key ON albums(title_key, rowid);",
+        "fts_sql": """
+CREATE VIRTUAL TABLE IF NOT EXISTS albums_fts USING fts5(
+    title,
+    artist_name,
+    folded,
+    content='albums',
+    content_rowid='rowid',
+    tokenize='unicode61 remove_diacritics 2'
+);
+""",
+        "triggers_sql": """
+CREATE TRIGGER IF NOT EXISTS albums_ai AFTER INSERT ON albums BEGIN
+    INSERT INTO albums_fts(rowid, title, artist_name, folded)
+    VALUES (new.rowid, new.title, new.artist_name, new.folded);
+END;
+CREATE TRIGGER IF NOT EXISTS albums_ad AFTER DELETE ON albums BEGIN
+    INSERT INTO albums_fts(albums_fts, rowid, title, artist_name, folded)
+    VALUES ('delete', old.rowid, old.title, old.artist_name, old.folded);
+END;
+CREATE TRIGGER IF NOT EXISTS albums_au AFTER UPDATE OF title, artist_name, folded ON albums BEGIN
+    INSERT INTO albums_fts(albums_fts, rowid, title, artist_name, folded)
+    VALUES ('delete', old.rowid, old.title, old.artist_name, old.folded);
+    INSERT INTO albums_fts(rowid, title, artist_name, folded)
+    VALUES (new.rowid, new.title, new.artist_name, new.folded);
+END;
+""",
+    },
+    "tracks": {
+        "env_id": "D1_TRACKS_ID",
+        "schema": TRACKS_SCHEMA,
+        "columns": (
+            "rowid",
+            "id",
+            "title",
+            "title_key",
+            "artist_id",
+            "artist_name",
+            "album_id",
+            "album_title",
+            "cover",
+            "duration_ms",
+            "folded",
+            "listeners",
+        ),
+        "fts_cols": ("title", "artist_name", "folded"),
+        "index_sql": "CREATE INDEX IF NOT EXISTS idx_tracks_title_key ON tracks(title_key, rowid);",
+        "fts_sql": """
+CREATE VIRTUAL TABLE IF NOT EXISTS tracks_fts USING fts5(
+    title,
+    artist_name,
+    folded,
+    content='tracks',
+    content_rowid='rowid',
+    tokenize='unicode61 remove_diacritics 2'
+);
+""",
+        "triggers_sql": """
+CREATE TRIGGER IF NOT EXISTS tracks_ai AFTER INSERT ON tracks BEGIN
+    INSERT INTO tracks_fts(rowid, title, artist_name, folded)
+    VALUES (new.rowid, new.title, new.artist_name, new.folded);
+END;
+CREATE TRIGGER IF NOT EXISTS tracks_ad AFTER DELETE ON tracks BEGIN
+    INSERT INTO tracks_fts(tracks_fts, rowid, title, artist_name, folded)
+    VALUES ('delete', old.rowid, old.title, old.artist_name, old.folded);
+END;
+CREATE TRIGGER IF NOT EXISTS tracks_au AFTER UPDATE OF title, artist_name, folded ON tracks BEGIN
+    INSERT INTO tracks_fts(tracks_fts, rowid, title, artist_name, folded)
+    VALUES ('delete', old.rowid, old.title, old.artist_name, old.folded);
+    INSERT INTO tracks_fts(rowid, title, artist_name, folded)
+    VALUES (new.rowid, new.title, new.artist_name, new.folded);
+END;
+""",
+    },
+}
+
+
+def sql_literal(value) -> str:
+    if value is None:
+        return "NULL"
+    if isinstance(value, bool):
+        return "1" if value else "0"
+    if isinstance(value, (int, float)):
+        return str(value)
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def row_hash(values: tuple) -> str:
+    payload = json.dumps(values, separators=(",", ":"), ensure_ascii=False).encode()
+    return hashlib.sha1(payload).hexdigest()
+
+
+class D1Client:
+    def __init__(self, account_id: str, api_token: str, database_id: str):
+        self.base = f"https://api.cloudflare.com/client/v4/accounts/{account_id}/d1/database/{database_id}"
+        self.token = api_token
+
+    def _request(self, method: str, url: str, body: bytes | None = None, headers: dict[str, str] | None = None):
+        req_headers = dict(headers or {})
+        if url.startswith(self.base):
+            req_headers["Authorization"] = f"Bearer {self.token}"
+        for attempt in range(8):
+            req = urllib.request.Request(url, data=body, headers=req_headers, method=method)
+            try:
+                with urllib.request.urlopen(req, timeout=120) as resp:
+                    raw = resp.read()
+                    return resp.status, raw
+            except urllib.error.HTTPError as exc:
+                err_body = exc.read().decode("utf-8", errors="replace")
+                if attempt == 7 or (exc.code != 429 and exc.code < 500):
+                    raise RuntimeError(f"HTTP {exc.code} on {method} {url}: {err_body[:500]}") from exc
+                wait = min(60, 2 ** attempt)
+                log(f"d1: retrying after HTTP {exc.code} in {wait}s")
+                time.sleep(wait)
+            except (urllib.error.URLError, TimeoutError) as exc:
+                if attempt == 7:
+                    raise
+                wait = min(60, 2 ** attempt)
+                log(f"d1: retrying after {exc} in {wait}s")
+                time.sleep(wait)
+
+    def query(self, sql: str, params: list | None = None) -> list[dict]:
+        payload = json.dumps({"sql": sql, **({"params": params} if params else {})}).encode()
+        _, raw = self._request("POST", f"{self.base}/query", payload, {"Content-Type": "application/json"})
+        data = json.loads(raw)
+        if not data.get("success"):
+            raise RuntimeError(f"D1 query failed: {data}")
+        return data.get("result") or []
+
+    def import_sql(self, sql_text: str, name: str) -> dict:
+        data_bytes = sql_text.encode("utf-8")
+        etag = hashlib.md5(data_bytes).hexdigest()
+        init_body = json.dumps({"action": "init", "etag": etag}).encode()
+        _, raw = self._request("POST", f"{self.base}/import", init_body, {"Content-Type": "application/json"})
+        init_res = json.loads(raw)
+        if not init_res.get("success"):
+            raise RuntimeError(f"D1 import init failed ({name}): {init_res}")
+        result = init_res["result"]
+        upload_url = result.get("upload_url")
+        filename = result.get("filename")
+        if upload_url:
+            self._request("PUT", upload_url, data_bytes, {"Content-Type": "application/octet-stream"})
+        ingest_body = json.dumps({"action": "ingest", "etag": etag, "filename": filename}).encode()
+        _, raw = self._request("POST", f"{self.base}/import", ingest_body, {"Content-Type": "application/json"})
+        ingest_res = json.loads(raw)
+        if not ingest_res.get("success"):
+            raise RuntimeError(f"D1 import ingest failed ({name}): {ingest_res}")
+        res = ingest_res["result"]
+        while res.get("status") not in ("complete", "error"):
+            time.sleep(1.5)
+            poll_body = json.dumps({"action": "poll", "current_bookmark": res.get("at_bookmark")}).encode()
+            _, raw = self._request("POST", f"{self.base}/import", poll_body, {"Content-Type": "application/json"})
+            poll_res = json.loads(raw)
+            if not poll_res.get("success"):
+                raise RuntimeError(f"D1 import poll failed ({name}): {poll_res}")
+            res = poll_res["result"]
+        if res.get("status") == "error":
+            raise RuntimeError(f"D1 import error ({name}): {res}")
+        return res
+
+
+def open_state() -> sqlite3.Connection:
+    STATE_DB.parent.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(str(STATE_DB), timeout=120)
+    db.execute("PRAGMA journal_mode=WAL")
+    db.execute("PRAGMA busy_timeout=120000")
+    for kind in TABLES:
+        db.execute(
+            f"CREATE TABLE IF NOT EXISTS {kind} (id TEXT PRIMARY KEY, rowid INTEGER NOT NULL, hash TEXT NOT NULL)"
+        )
+    db.commit()
+    return db
+
+
+def format_insert_chunk(kind: str, rows: list[tuple]) -> str:
+    cols = ", ".join(TABLES[kind]["columns"])
+    lines: list[str] = []
+    for start in range(0, len(rows), ROWS_PER_INSERT):
+        batch = rows[start : start + ROWS_PER_INSERT]
+        values = ",\n".join("(" + ",".join(sql_literal(v) for v in row) + ")" for row in batch)
+        lines.append(f"INSERT INTO {kind} ({cols}) VALUES\n{values};")
+    return "\n".join(lines) + "\n"
+
+
+def format_upsert_chunk(kind: str, rows: list[tuple]) -> str:
+    cols = TABLES[kind]["columns"]
+    col_list = ", ".join(cols)
+    update_cols = [c for c in cols if c not in ("rowid", "id")]
+    update_clause = ", ".join(f"{c}=excluded.{c}" for c in update_cols)
+    lines: list[str] = []
+    for start in range(0, len(rows), ROWS_PER_INSERT):
+        batch = rows[start : start + ROWS_PER_INSERT]
+        values = ",\n".join("(" + ",".join(sql_literal(v) for v in row) + ")" for row in batch)
+        lines.append(
+            f"INSERT INTO {kind} ({col_list}) VALUES\n{values}\n"
+            f"ON CONFLICT(id) DO UPDATE SET {update_clause};"
+        )
+    return "\n".join(lines) + "\n"
+
+
+def d1_client(kind: str) -> D1Client:
+    return D1Client(
+        os.environ["CF_ACCOUNT_ID"],
+        os.environ["CF_API_TOKEN"],
+        os.environ[TABLES[kind]["env_id"]],
+    )
+
+
+def seed(kind: str, sqlite_path: Path, resume_rowid: int = 0, skip_base: bool = False, skip_fts: bool = False) -> None:
+    spec = TABLES[kind]
+    client = d1_client(kind)
+    src = sqlite3.connect(f"file:{sqlite_path}?mode=ro", uri=True)
+    max_rowid = src.execute(f"SELECT coalesce(max(rowid), 0) FROM {kind}").fetchone()[0]
+    log(f"seed/{kind}: source has {max_rowid} rows")
+
+    if not skip_base and resume_rowid == 0:
+        reset_sql = f"""
+DROP TRIGGER IF EXISTS {kind}_ai;
+DROP TRIGGER IF EXISTS {kind}_ad;
+DROP TRIGGER IF EXISTS {kind}_au;
+DROP TABLE IF EXISTS {kind}_fts;
+DROP TABLE IF EXISTS {kind};
+{spec['schema']}
+{spec['index_sql']}
+"""
+        log(f"seed/{kind}: initializing base table and key index")
+        client.import_sql(reset_sql, f"{kind}-schema.sql")
+
+    state = open_state()
+    if not skip_base:
+        if resume_rowid == 0:
+            state.execute(f"DELETE FROM {kind}")
+            state.commit()
+        cols = ", ".join(spec["columns"])
+        offset = resume_rowid
+        total_written = 0
+        while offset < max_rowid:
+            upper = min(offset + SEED_CHUNK_ROWS, max_rowid)
+            rows = src.execute(
+                f"SELECT {cols} FROM {kind} WHERE rowid > ? AND rowid <= ? ORDER BY rowid ASC",
+                (offset, upper),
+            ).fetchall()
+            if not rows:
+                offset = upper
+                continue
+            sql_text = format_insert_chunk(kind, rows)
+            started = time.time()
+            res = client.import_sql(sql_text, f"{kind}-rows-{offset + 1}-{upper}.sql")
+            elapsed = time.time() - started
+            meta = res.get("result", {}).get("meta", {})
+            rows_written = meta.get("rows_written", 0)
+            total_written += rows_written
+            state.executemany(
+                f"INSERT OR REPLACE INTO {kind} VALUES (?, ?, ?)",
+                [(r[1], r[0], row_hash(r[1:])) for r in rows],
+            )
+            state.commit()
+            log(
+                f"seed/{kind}: rows {offset + 1}..{upper}/{max_rowid} "
+                f"({elapsed:.1f}s, d1_rows_written={rows_written}, total_written={total_written})"
+            )
+            offset = upper
+
+    if not skip_fts:
+        log(f"seed/{kind}: creating FTS5 table")
+        client.import_sql(spec["fts_sql"], f"{kind}-fts-schema.sql")
+        fts_cols = ", ".join(spec["fts_cols"])
+        offset = 0
+        total_fts_written = 0
+        while offset < max_rowid:
+            upper = min(offset + FTS_CHUNK_ROWS, max_rowid)
+            started = time.time()
+            fts_sql = (
+                f"INSERT INTO {kind}_fts(rowid, {fts_cols}) "
+                f"SELECT rowid, {fts_cols} FROM {kind} WHERE rowid > {offset} AND rowid <= {upper};"
+            )
+            res = client.import_sql(fts_sql, f"{kind}-fts-{offset + 1}-{upper}.sql")
+            elapsed = time.time() - started
+            meta = res.get("result", {}).get("meta", {})
+            rows_written = meta.get("rows_written", 0)
+            total_fts_written += rows_written
+            log(
+                f"seed/{kind}: fts {offset + 1}..{upper}/{max_rowid} "
+                f"({elapsed:.1f}s, d1_rows_written={rows_written}, total_fts_written={total_fts_written})"
+            )
+            offset = upper
+        log(f"seed/{kind}: installing FTS5 maintenance triggers")
+        client.import_sql(spec["triggers_sql"], f"{kind}-triggers.sql")
+
+    src.close()
+    state.close()
+    log(f"seed/{kind}: complete")
+
+
+def iter_duckdb_rows(con, kind: str):
+    if kind == "artists":
+        cursor = con.execute("""
+            WITH dedup_core AS (
+                SELECT DISTINCT ON (id) id, name, image, genres, doc FROM core
+            ),
+            dedup_stats AS (
+                SELECT artist, max(listeners) AS listeners FROM artist_stats GROUP BY artist
+            )
+            SELECT
+                c.id::VARCHAR,
+                c.name,
+                json_extract_string(c.doc, '$.sortName'),
+                json_extract_string(c.doc, '$.type'),
+                coalesce(json_extract_string(c.doc, '$.disambiguation'), ''),
+                c.genres,
+                json_extract(c.doc, '$.aliases'),
+                c.image,
+                coalesce(s.listeners, 0) AS listeners
+            FROM dedup_core c
+            LEFT JOIN dedup_stats s ON s.artist = c.id
+            WHERE length(trim(coalesce(c.name, ''))) > 0
+        """)
+        while rows := cursor.fetchmany(25_000):
+            for mbid, name, sort_name, kind_val, disambig, genres, aliases_json, image, listeners in rows:
+                raw_aliases = json.loads(aliases_json) if aliases_json else []
+                name_lower = name.lower()
+                aliases = [a for a in raw_aliases if a and a.lower() != name_lower][:MAX_ALIASES]
+                genre_list = [g for g in (genres or []) if g][:MAX_GENRES]
+                yield (
+                    mbid,
+                    name,
+                    fold_key(name),
+                    sort_name or name,
+                    kind_val,
+                    disambig,
+                    json.dumps(genre_list, separators=(",", ":"), ensure_ascii=False),
+                    json.dumps(aliases, separators=(",", ":"), ensure_ascii=False),
+                    folded_tokens(name, *aliases),
+                    image,
+                    int(listeners or 0),
+                )
+    elif kind == "albums":
+        cursor = con.execute("""
+            WITH dedup_core AS (
+                SELECT DISTINCT ON (id) id, name FROM core
+            ),
+            dedup_summaries AS (
+                SELECT DISTINCT ON (rg) rg, title, artistId, type, secondaryTypes, firstReleaseDate, cover, bootlegOnly
+                FROM summaries
+            ),
+            dedup_stats AS (
+                SELECT rg, max(listeners) AS listeners FROM album_stats GROUP BY rg
+            )
+            SELECT
+                s.rg::VARCHAR,
+                s.title,
+                s.artistId::VARCHAR,
+                coalesce(c.name, ''),
+                coalesce(s.type, 'Album'),
+                s.secondaryTypes,
+                s.firstReleaseDate,
+                s.cover,
+                coalesce(st.listeners, 0) AS listeners
+            FROM dedup_summaries s
+            LEFT JOIN dedup_core c ON c.id = s.artistId
+            LEFT JOIN dedup_stats st ON st.rg = s.rg
+            WHERE NOT s.bootlegOnly AND length(trim(coalesce(s.title, ''))) > 0
+        """)
+        while rows := cursor.fetchmany(25_000):
+            for rg, title, artist_id, artist_name, kind_val, sec_types, rel_date, cover, listeners in rows:
+                yield (
+                    rg,
+                    title,
+                    fold_key(title),
+                    artist_id,
+                    artist_name,
+                    kind_val,
+                    json.dumps(sec_types or [], separators=(",", ":"), ensure_ascii=False),
+                    rel_date,
+                    cover,
+                    folded_tokens(title, artist_name),
+                    int(listeners or 0),
+                )
+    elif kind == "tracks":
+        cursor = con.execute(f"""
+            WITH dedup_core AS (
+                SELECT DISTINCT ON (id) id, name FROM core
+            ),
+            dedup_summaries AS (
+                SELECT DISTINCT ON (rg) rg, title, type, secondaryTypes, cover, bootlegOnly FROM summaries
+            ),
+            dedup_rec_stats AS (
+                SELECT recording, max(listeners) AS listeners FROM recording_stats WHERE listeners >= {TRACK_MIN_LISTENERS} GROUP BY recording
+            )
+            SELECT
+                t.recording::VARCHAR,
+                t.title,
+                t.artist::VARCHAR,
+                coalesce(c.name, ''),
+                t.rg::VARCHAR,
+                coalesce(t.album_title, ''),
+                t.cover,
+                t.durationMs,
+                t.listeners
+            FROM (
+                SELECT *,
+                       row_number() OVER (
+                           PARTITION BY artist, regexp_replace(lower(replace(title, '&', 'and')), '[^[:alnum:]]+', '', 'g')
+                           ORDER BY listeners DESC, recording
+                       ) AS variant
+                FROM (
+                    SELECT
+                        r.artist,
+                        r.recording,
+                        st.listeners,
+                        arg_max(r.title, pick) AS title,
+                        arg_max(r.durationMs, pick) AS durationMs,
+                        arg_max(r.rg, pick) AS rg,
+                        arg_max(r.album_title, pick) AS album_title,
+                        arg_max(r.cover, pick) AS cover
+                    FROM (
+                        SELECT
+                            r.artist,
+                            r.recording,
+                            r.title,
+                            r.durationMs,
+                            r.rg,
+                            s.title AS album_title,
+                            s.cover,
+                            (r.official::INT * 4 + (s.type = 'Album')::INT * 2 + (len(s.secondaryTypes) = 0)::INT)::VARCHAR || r.rg::VARCHAR AS pick
+                        FROM recordings r
+                        JOIN dedup_summaries s ON s.rg = r.rg
+                        WHERE NOT s.bootlegOnly AND r.artist IS NOT NULL AND length(trim(coalesce(r.title, ''))) > 0
+                    ) r
+                    JOIN dedup_rec_stats st ON st.recording = r.recording
+                    GROUP BY r.artist, r.recording, st.listeners
+                )
+            ) t
+            LEFT JOIN dedup_core c ON c.id = t.artist
+            WHERE t.variant = 1
+            QUALIFY row_number() OVER (PARTITION BY t.recording ORDER BY t.listeners DESC) = 1
+        """)
+        while rows := cursor.fetchmany(25_000):
+            for rec_id, title, artist_id, artist_name, album_id, album_title, cover, duration_ms, listeners in rows:
+                yield (
+                    rec_id,
+                    title,
+                    fold_key(title),
+                    artist_id,
+                    artist_name,
+                    album_id,
+                    album_title,
+                    cover,
+                    int(duration_ms) if duration_ms is not None else None,
+                    folded_tokens(title, artist_name),
+                    int(listeners or 0),
+                )
+
+
+def sync(kind: str) -> None:
+    state = open_state()
+    existing = {
+        entity_id: (rowid, digest)
+        for entity_id, rowid, digest in state.execute(f"SELECT id, rowid, hash FROM {kind}").fetchall()
+    }
+    next_rowid = (state.execute(f"SELECT coalesce(max(rowid), 0) FROM {kind}").fetchone()[0]) + 1
+    con = connect_duckdb()
+
+    upserts: list[tuple] = []
+    state_updates: list[tuple[str, int, str]] = []
+    for row in iter_duckdb_rows(con, kind):
+        entity_id = row[0]
+        prev = existing.pop(entity_id, None)
+        digest = row_hash(row)
+        if prev is not None and prev[1] == digest:
+            continue
+        if prev is not None:
+            rowid = prev[0]
+        else:
+            rowid = next_rowid
+            next_rowid += 1
+        upserts.append((rowid, *row))
+        state_updates.append((entity_id, rowid, digest))
+    con.close()
+
+    deleted = list(existing.keys())
+    log(f"sync/{kind}: {len(upserts)} upserts, {len(deleted)} deletes")
+    if not upserts and not deleted:
+        state.close()
+        return
+
+    client = d1_client(kind)
+    for start in range(0, len(upserts), 25_000):
+        chunk = upserts[start : start + 25_000]
+        sql_text = format_upsert_chunk(kind, chunk)
+        client.import_sql(sql_text, f"{kind}-sync-{start}.sql")
+        state.executemany(
+            f"INSERT OR REPLACE INTO {kind} VALUES (?, ?, ?)",
+            state_updates[start : start + 25_000],
+        )
+        state.commit()
+
+    for start in range(0, len(deleted), 5_000):
+        chunk = deleted[start : start + 5_000]
+        sql_text = "\n".join(f"DELETE FROM {kind} WHERE id = {sql_literal(eid)};" for eid in chunk) + "\n"
+        client.import_sql(sql_text, f"{kind}-delete-{start}.sql")
+        state.executemany(f"DELETE FROM {kind} WHERE id = ?", [(eid,) for eid in chunk])
+        state.commit()
+
+    state.close()
+    log(f"sync/{kind}: done")
+
+
+def main() -> None:
+    cmd = sys.argv[1]
+    if cmd == "seed":
+        kind = sys.argv[2]
+        sqlite_path = Path(sys.argv[3])
+        resume = int(sys.argv[4]) if len(sys.argv) > 4 else 0
+        skip_base = "--skip-base" in sys.argv
+        skip_fts = "--skip-fts" in sys.argv
+        seed(kind, sqlite_path, resume_rowid=resume, skip_base=skip_base, skip_fts=skip_fts)
+    elif cmd == "sync":
+        kinds = list(TABLES) if len(sys.argv) < 3 or sys.argv[2] == "all" else [sys.argv[2]]
+        for kind in kinds:
+            sync(kind)
+    else:
+        raise SystemExit(f"Unknown command: {cmd}")
+
+
+if __name__ == "__main__":
+    main()

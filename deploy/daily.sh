@@ -37,4 +37,8 @@ fi
 "$PY" "$REPO/aurral_data/build.py" artists
 "$PY" "$REPO/aurral_data/build.py" genres
 "$PY" "$REPO/aurral_data/build.py" albums
+if [ -f "$DATA_DIR/.cf" ]; then
+  set -a; . "$DATA_DIR/.cf"; set +a
+  "$PY" "$REPO/aurral_data/search_sync.py" sync all
+fi
 echo "$watermark" > state/watermark

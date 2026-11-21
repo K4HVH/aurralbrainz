@@ -15,7 +15,7 @@ All JSON, gzip-encoded, under `v1/`.
 
 Merged MBIDs get a copy of the current file. Listener counts show one significant figure and lists sort on two, so a file only changes when its popularity really moves. Every list has a fixed order, so the same data always builds the same bytes.
 
-Search lives in `search/`, a Cloudflare Worker on `data.aurral.org/search/*`.
+Search lives in `search/`, a Cloudflare Worker on `data.aurral.org/v1/search*` (and legacy `/search/*`) backed by three Cloudflare D1 FTS5 databases (`aurral-search-artists`, `aurral-search-albums`, `aurral-search-tracks`) built by `aurral_data/search_index.py` and kept in sync daily by `aurral_data/search_sync.py`.
 
 ## Pipeline
 
