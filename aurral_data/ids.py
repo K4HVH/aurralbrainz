@@ -1,6 +1,7 @@
 import asyncio
 import os
 import sys
+import time
 from pathlib import Path
 
 import asyncpg
@@ -16,6 +17,8 @@ SEND_LIMIT = int(os.environ.get("IDS_LIMIT", "200000"))
 CHUNK_ROWS = 100_000
 ROWS_PER_INSERT = 200
 ROW_PRICE_PER_MILLION = 1.00
+IMPORT_TRIES = 4
+IMPORT_RETRY_SECONDS = 30
 SCHEMA = "CREATE TABLE IF NOT EXISTS ids (key TEXT PRIMARY KEY, recording BLOB, album BLOB, artist BLOB NOT NULL) WITHOUT ROWID;"
 COLUMNS = "key VARCHAR, recording UUID, album UUID, artist UUID"
 PICK = "(r.official::INT * 4 + (s.type = 'Album')::INT * 2 + (len(s.secondaryTypes) = 0)::INT)::VARCHAR || r.rg::VARCHAR"
@@ -96,6 +99,18 @@ def upserts(rows: list[tuple]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def import_again(client: D1Client, sql: str, name: str) -> None:
+    for attempt in range(IMPORT_TRIES):
+        try:
+            client.import_sql(sql, name)
+            return
+        except RuntimeError as error:
+            if attempt == IMPORT_TRIES - 1:
+                raise
+            log(f"ids: {name} failed, sending it again in {IMPORT_RETRY_SECONDS}s: {str(error)[:300]}")
+            time.sleep(IMPORT_RETRY_SECONDS)
+
+
 def send(bulk: bool, dry_run: bool) -> None:
     con = connect()
     if not bulk and not con.execute("SELECT count(*) FROM sent").fetchone()[0]:
@@ -119,18 +134,18 @@ def send(bulk: bool, dry_run: bool) -> None:
         send_gotify("AurralBrainz ID lookup held", message)
         raise SystemExit(HELD_EXIT)
     client = D1Client(os.environ["CF_ACCOUNT_ID"], os.environ["CF_API_TOKEN"], os.environ["D1_TRACKS_ID"])
-    client.import_sql(SCHEMA, "ids-schema.sql")
+    client.query(SCHEMA)
     for start in range(0, changed, CHUNK_ROWS):
         window = f"n > {start} AND n <= {start + CHUNK_ROWS}"
         rows = con.execute(f"SELECT key, recording, album, artist FROM changed WHERE {window} ORDER BY n").fetchall()
-        client.import_sql(upserts(rows), f"ids-{start}.sql")
+        import_again(client, upserts(rows), f"ids-{start}.sql")
         con.execute(f"DELETE FROM sent WHERE key IN (SELECT key FROM changed WHERE {window})")
         con.execute(f"INSERT INTO sent SELECT key, recording, album, artist FROM changed WHERE {window}")
         log(f"ids: {min(start + CHUNK_ROWS, changed)} of {changed} sent")
     for start in range(0, removed, CHUNK_ROWS):
         window = f"n > {start} AND n <= {start + CHUNK_ROWS}"
         keys = [key for (key,) in con.execute(f"SELECT key FROM removed WHERE {window}").fetchall()]
-        client.import_sql("".join(f"DELETE FROM ids WHERE key = {text(key)};\n" for key in keys), f"ids-removed-{start}.sql")
+        import_again(client, "".join(f"DELETE FROM ids WHERE key = {text(key)};\n" for key in keys), f"ids-removed-{start}.sql")
         con.execute(f"DELETE FROM sent WHERE key IN (SELECT key FROM removed WHERE {window})")
     con.close()
     log("ids: done")

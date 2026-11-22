@@ -174,6 +174,9 @@ def row_hash(values: tuple) -> str:
     return hashlib.sha1(payload).hexdigest()
 
 
+IMPORT_DEADLINE_SECONDS = 600
+
+
 class D1Client:
     def __init__(self, account_id: str, api_token: str, database_id: str):
         self.base = f"https://api.cloudflare.com/client/v4/accounts/{account_id}/d1/database/{database_id}"
@@ -219,25 +222,29 @@ class D1Client:
         init_res = json.loads(raw)
         if not init_res.get("success"):
             raise RuntimeError(f"D1 import init failed ({name}): {init_res}")
-        result = init_res["result"]
-        upload_url = result.get("upload_url")
-        filename = result.get("filename")
-        if upload_url:
-            self._request("PUT", upload_url, data_bytes, {"Content-Type": "application/octet-stream"})
-        ingest_body = json.dumps({"action": "ingest", "etag": etag, "filename": filename}).encode()
-        _, raw = self._request("POST", f"{self.base}/import", ingest_body, {"Content-Type": "application/json"})
-        ingest_res = json.loads(raw)
-        if not ingest_res.get("success"):
-            raise RuntimeError(f"D1 import ingest failed ({name}): {ingest_res}")
-        res = ingest_res["result"]
+        res = init_res["result"]
+        # D1 answers init for a file it already holds by starting the import itself, with no upload URL.
+        if res.get("upload_url"):
+            self._request("PUT", res["upload_url"], data_bytes, {"Content-Type": "application/octet-stream"})
+            ingest_body = json.dumps({"action": "ingest", "etag": etag, "filename": res["filename"]}).encode()
+            _, raw = self._request("POST", f"{self.base}/import", ingest_body, {"Content-Type": "application/json"})
+            ingest_res = json.loads(raw)
+            if not ingest_res.get("success"):
+                raise RuntimeError(f"D1 import ingest failed ({name}): {ingest_res}")
+            res = ingest_res["result"]
+        bookmark = res.get("at_bookmark")
+        deadline = time.monotonic() + IMPORT_DEADLINE_SECONDS
         while res.get("status") not in ("complete", "error"):
+            if time.monotonic() > deadline:
+                raise RuntimeError(f"D1 import never finished ({name}): {json.dumps(res)[:300]}")
             time.sleep(1.5)
-            poll_body = json.dumps({"action": "poll", "current_bookmark": res.get("at_bookmark")}).encode()
-            _, raw = self._request("POST", f"{self.base}/import", poll_body, {"Content-Type": "application/json"})
+            poll = {"action": "poll", **({"current_bookmark": bookmark} if bookmark else {})}
+            _, raw = self._request("POST", f"{self.base}/import", json.dumps(poll).encode(), {"Content-Type": "application/json"})
             poll_res = json.loads(raw)
             if not poll_res.get("success"):
                 raise RuntimeError(f"D1 import poll failed ({name}): {poll_res}")
             res = poll_res["result"]
+            bookmark = res.get("at_bookmark") or bookmark
         if res.get("status") == "error":
             raise RuntimeError(f"D1 import error ({name}): {res}")
         return res
