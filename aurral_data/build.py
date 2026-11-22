@@ -467,26 +467,32 @@ class Publisher:
 def publish_artists(publisher: Publisher, only: set[str] | None) -> None:
     con = connect()
     artist_pieces(con)
-    cursor = con.execute("""
-        SELECT c.id::VARCHAR, c.doc, shown(s.listeners), a.albums, p.appears, t.tracks, n.similar
-        FROM core c LEFT JOIN artist_stats s ON s.artist = c.id LEFT JOIN piece_albums a ON a.artist = c.id
-        LEFT JOIN piece_appears p ON p.artist = c.id LEFT JOIN piece_tracks t ON t.artist = c.id
-        LEFT JOIN piece_similar n ON n.artist = c.id
-    """)
     count = 0
-    while rows := cursor.fetchmany(5000):
-        for mbid, doc, listeners, albums, appears, tracks, similar in rows:
-            if only is not None and mbid not in only:
-                continue
-            document = json.loads(doc)
-            old_ids = document.pop("oldIds")
-            appears_on = [{**entry["album"], "artistId": entry["artistId"], "artistName": entry["artistName"]}
-                          for entry in json.loads(appears or "[]")]
-            document.update(listeners=listeners, albums=json.loads(albums or "[]"), appearsOn=appears_on,
-                            topTracks=json.loads(tracks or "[]"), similar=json.loads(similar or "[]"))
-            publisher.add(f"artist/{mbid}", document, old_ids)
-            count += 1
-        log(f"artists: {count} written, {publisher.uploaded} uploads")
+    for bucket in "0123456789abcdef":
+        cursor = con.execute("""
+            WITH c AS (SELECT id, doc FROM core WHERE left(id::VARCHAR, 1) = ?),
+                 s AS (SELECT artist, listeners FROM artist_stats WHERE left(artist::VARCHAR, 1) = ?),
+                 a AS (SELECT artist, albums FROM piece_albums WHERE left(artist::VARCHAR, 1) = ?),
+                 p AS (SELECT artist, appears FROM piece_appears WHERE left(artist::VARCHAR, 1) = ?),
+                 t AS (SELECT artist, tracks FROM piece_tracks WHERE left(artist::VARCHAR, 1) = ?),
+                 n AS (SELECT artist, similar FROM piece_similar WHERE left(artist::VARCHAR, 1) = ?)
+            SELECT c.id::VARCHAR, c.doc, shown(s.listeners), a.albums, p.appears, t.tracks, n.similar
+            FROM c LEFT JOIN s ON s.artist = c.id LEFT JOIN a ON a.artist = c.id
+            LEFT JOIN p ON p.artist = c.id LEFT JOIN t ON t.artist = c.id LEFT JOIN n ON n.artist = c.id
+        """, [bucket] * 6)
+        while rows := cursor.fetchmany(5000):
+            for mbid, doc, listeners, albums, appears, tracks, similar in rows:
+                if only is not None and mbid not in only:
+                    continue
+                document = json.loads(doc)
+                old_ids = document.pop("oldIds")
+                appears_on = [{**entry["album"], "artistId": entry["artistId"], "artistName": entry["artistName"]}
+                              for entry in json.loads(appears or "[]")]
+                document.update(listeners=listeners, albums=json.loads(albums or "[]"), appearsOn=appears_on,
+                                topTracks=json.loads(tracks or "[]"), similar=json.loads(similar or "[]"))
+                publisher.add(f"artist/{mbid}", document, old_ids)
+                count += 1
+            log(f"artists: {count} written, {publisher.uploaded} uploads")
     publisher.flush()
     con.close()
 
