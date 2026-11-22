@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -56,8 +57,9 @@ def pick_p18_filename(entity: dict) -> str | None:
 def commons_url(filename: str) -> str:
     canon = filename.strip().replace(" ", "_")
     canon = canon[0].upper() + canon[1:]
+    digest = hashlib.md5(canon.encode("utf-8")).hexdigest()
     encoded = urllib.parse.quote(canon, safe="")
-    return f"https://commons.wikimedia.org/wiki/Special:FilePath/{encoded}?width={PHOTO_WIDTH}"
+    return f"https://upload.wikimedia.org/wikipedia/commons/{digest[0]}/{digest[:2]}/{encoded}"
 
 
 def fetch_batch(qids: list[str]) -> dict[str, str | None]:

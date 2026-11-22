@@ -10,7 +10,7 @@ import time
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 import duckdb
 
@@ -130,7 +130,17 @@ def rating(raw) -> dict | None:
     return {"count": raw.get("Count") or 0, "value": raw["Value"]}
 
 
+WIKIMEDIA_FILEPATH_RE = re.compile(r"^https?://commons\.wikimedia\.org/wiki/Special:FilePath/([^?#]+)", re.IGNORECASE)
+
+
 def origin_url(url: str) -> str | None:
+    wm = WIKIMEDIA_FILEPATH_RE.match(url)
+    if wm:
+        decoded = unquote(wm.group(1)).strip().replace(" ", "_")
+        if decoded:
+            canon = decoded[0].upper() + decoded[1:]
+            digest = hashlib.md5(canon.encode("utf-8")).hexdigest()
+            return f"https://upload.wikimedia.org/wikipedia/commons/{digest[0]}/{digest[:2]}/{quote(canon, safe='')}"
     for proxy, origin in IMAGE_ORIGINS:
         if url.startswith(proxy):
             return origin + url[len(proxy):]
