@@ -1,7 +1,12 @@
+interface RateLimit {
+  limit(options: { key: string }): Promise<{ success: boolean }>;
+}
+
 interface Env {
   ARTISTS_DB: D1Database;
   ALBUMS_DB: D1Database;
   TRACKS_DB: D1Database;
+  SEARCH_RATE_LIMITER?: RateLimit;
 }
 
 type ArtistRow = {
@@ -496,6 +501,20 @@ export default {
     const cacheKey = normalizedCacheKey(url, rawQuery, limit, artist);
     const cached = await cache.match(cacheKey);
     if (cached) return cached;
+
+    if (env.SEARCH_RATE_LIMITER) {
+      const ip = request.headers.get("cf-connecting-ip") ?? "unknown";
+      const { success } = await env.SEARCH_RATE_LIMITER.limit({ key: `search:${ip}` });
+      if (!success) {
+        return new Response(JSON.stringify({ error: "Too many requests" }), {
+          status: 429,
+          headers: {
+            "Content-Type": "application/json; charset=utf-8",
+            "Retry-After": "60",
+          },
+        });
+      }
+    }
 
     let response: Response;
     if (path === "/v1/search") {

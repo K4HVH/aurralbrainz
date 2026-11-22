@@ -22,5 +22,15 @@
       "database_name": "aurral-search-tracks",
       "database_id": "dc020efc-fa81-404a-a08c-f521a43f0cb9"
     }
+  ],
+  "ratelimits": [
+    {
+      "name": "SEARCH_RATE_LIMITER",
+      "namespace_id": "1001",
+      "simple": {
+        "limit": 60,
+        "period": 60
+      }
+    }
   ]
 }

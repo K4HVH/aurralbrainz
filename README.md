@@ -1,6 +1,6 @@
-# aurral-data
+# aurral-data (AurralBrainz)
 
-Builds the metadata files Aurral reads from `data.aurral.org`: one file per artist, album and genre, built from MusicBrainz and ListenBrainz. Run it yourself to serve your own copy, then point Aurral's metadata base URL at it.
+Builds **AurralBrainz**, the metadata files Aurral reads from `data.aurral.org`: one file per artist, album and genre, built from open [MetaBrainz](https://metabrainz.org) data ([MusicBrainz](https://musicbrainz.org), [ListenBrainz](https://listenbrainz.org), and the [Cover Art Archive](https://coverartarchive.org)). Run it yourself to serve your own copy, then point Aurral's metadata base URL at it.
 
 ## Files
 
