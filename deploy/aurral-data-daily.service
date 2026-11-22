@@ -1,9 +1,14 @@
 [Unit]
 Description=Update data.aurral.org from MusicBrainz and ListenBrainz
 After=docker.service
+StartLimitIntervalSec=6h
+StartLimitBurst=3
 
 [Service]
 Type=oneshot
 Nice=10
 IOSchedulingClass=idle
 ExecStart=/bin/sh /opt/aurral-data/deploy/daily.sh
+Restart=on-failure
+RestartSec=5min
+RestartPreventExitStatus=3

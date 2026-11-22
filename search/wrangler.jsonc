@@ -4,6 +4,7 @@
   "compatibility_date": "2026-11-01",
   "routes": [
     { "pattern": "data.aurral.org/v1/search*", "zone_name": "aurral.org" },
+    { "pattern": "data.aurral.org/v1/ids*", "zone_name": "aurral.org" },
     { "pattern": "data.aurral.org/search/*", "zone_name": "aurral.org" }
   ],
   "d1_databases": [

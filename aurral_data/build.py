@@ -27,6 +27,14 @@ POPULAR_TRACKS_FLOOR = 100
 POPULAR_TRACKS_MAX = 3
 GENRE_ARTISTS_LIMIT = 200
 CACHE_CONTROL = "public, max-age=86400, stale-while-revalidate=86400"
+FRESH_CACHE_CONTROL = "public, max-age=3600, stale-while-revalidate=86400"
+FRESH_RELEASE_DAYS = 90
+FRESH_RELEASE_TYPES = ("Album", "EP", "Single")
+VARIOUS_ARTISTS = "89ad4ac3-39f7-470e-963a-56509c546377"
+UPLOAD_LIMIT = int(os.environ.get("UPLOAD_LIMIT", "100000"))
+UPLOAD_BATCH = 2000
+WRITE_PRICE_PER_MILLION = 4.50
+HELD_EXIT = 3
 ARTIST_IMAGE_RANK = {"poster": 0, "artist": 1, "thumb": 2, "fanart": 3, "background": 4, "banner": 8, "logo": 9}
 COVER_KINDS = {"front", "cover", "albumcover"}
 PART_KINDS = {"back", "booklet", "medium", "tray", "spine", "disc", "logo"}
@@ -420,12 +428,14 @@ def artist_pieces(con: duckdb.DuckDBPyConnection) -> None:
 class Publisher:
     def __init__(self, dry_run: bool):
         self.dry_run = dry_run
-        self.state = sqlite3.connect(work / ("dry-run.db" if dry_run else "published.db"))
+        self.state = sqlite3.connect(work / "published.db")
         self.state.execute("CREATE TABLE IF NOT EXISTS files (key TEXT PRIMARY KEY, hash TEXT NOT NULL)")
         self.local = threading.local()
         self.pool = ThreadPoolExecutor(24, initializer=None if dry_run else self.connect)
-        self.pending: list[tuple[str, str, bytes]] = []
+        self.pending: list[tuple[str, str, bytes, str]] = []
         self.uploaded = 0
+        self.held = 0
+        self.streaming = dry_run or os.environ.get("ALLOW_BULK") == "1"
         if not dry_run:
             import socket
             if not getattr(socket.getaddrinfo, "_aurral_locked", False):
@@ -449,7 +459,11 @@ class Publisher:
             config=Config(retries={"max_attempts": 8, "mode": "adaptive"}),
         )
 
-    def add(self, path: str, document: dict, aliases: list[str] = ()) -> None:
+    @property
+    def changed(self) -> int:
+        return self.uploaded + len(self.pending) + self.held
+
+    def add(self, path: str, document: dict, aliases: list[str] = (), cache_control: str = CACHE_CONTROL) -> None:
         raw = json.dumps(document, separators=(",", ":"), ensure_ascii=False).encode()
         digest = hashlib.sha1(raw).hexdigest()
         body = None
@@ -457,20 +471,36 @@ class Publisher:
             known = self.state.execute("SELECT hash FROM files WHERE key = ?", (key,)).fetchone()
             if known and known[0] == digest:
                 continue
-            body = body or gzip.compress(raw, 6)
-            self.pending.append((key, digest, body))
-        if len(self.pending) >= 2000:
+            if self.held:
+                self.held += 1
+            elif not self.streaming and len(self.pending) >= UPLOAD_LIMIT:
+                self.held = len(self.pending) + 1
+                self.pending = []
+            else:
+                body = body or gzip.compress(raw, 6)
+                self.pending.append((key, digest, body, cache_control))
+        if self.streaming and len(self.pending) >= UPLOAD_BATCH:
             self.flush()
 
-    def put(self, item: tuple[str, str, bytes]) -> None:
-        key, _, body = item
+    def finish(self, stage: str) -> None:
+        if self.held:
+            cost = self.held * WRITE_PRICE_PER_MILLION / 1_000_000
+            message = (f"{stage}: {self.held} files changed, over the limit of {UPLOAD_LIMIT}. Nothing was uploaded. "
+                       f"Uploading them costs about ${cost:.2f}. To publish, run daily.sh with ALLOW_BULK=1.")
+            log(message)
+            send_gotify("AurralBrainz upload held", message)
+            raise SystemExit(HELD_EXIT)
+        self.flush()
+
+    def put(self, item: tuple[str, str, bytes, str]) -> None:
+        key, _, body, cache_control = item
         if self.dry_run:
             return
         from botocore.exceptions import ClientError
         for attempt in range(8):
             try:
                 self.local.s3.put_object(Bucket=os.environ["R2_BUCKET"], Key=key, Body=body, ContentEncoding="gzip",
-                                   ContentType="application/json; charset=utf-8", CacheControl=CACHE_CONTROL)
+                                   ContentType="application/json; charset=utf-8", CacheControl=cache_control)
                 return
             except ClientError as error:
                 status = error.response["ResponseMetadata"].get("HTTPStatusCode", 0)
@@ -479,19 +509,19 @@ class Publisher:
                 time.sleep(min(300, 5 * 2 ** attempt))
 
     def flush(self) -> None:
-        if not self.pending:
-            return
-        list(self.pool.map(self.put, self.pending))
-        if self.dry_run:
-            with (work / "digests.tsv").open("a") as digests:
-                digests.writelines(f"{key}\t{digest}\n" for key, digest, _ in self.pending)
-            for key, digest, body in self.pending[:50]:
-                self.sample.write({"key": key, "bytes": len(body), "doc": json.loads(gzip.decompress(body))})
-        else:
-            self.state.executemany("INSERT OR REPLACE INTO files VALUES (?, ?)", [(k, d) for k, d, _ in self.pending])
-            self.state.commit()
-        self.uploaded += len(self.pending)
-        self.pending = []
+        pending, self.pending = self.pending, []
+        for start in range(0, len(pending), UPLOAD_BATCH):
+            batch = pending[start:start + UPLOAD_BATCH]
+            list(self.pool.map(self.put, batch))
+            if self.dry_run:
+                with (work / "digests.tsv").open("a") as digests:
+                    digests.writelines(f"{key}\t{digest}\n" for key, digest, _, _ in batch)
+                for key, digest, body, _ in batch[:50]:
+                    self.sample.write({"key": key, "bytes": len(body), "doc": json.loads(gzip.decompress(body))})
+            else:
+                self.state.executemany("INSERT OR REPLACE INTO files VALUES (?, ?)", [(k, d) for k, d, _, _ in batch])
+                self.state.commit()
+            self.uploaded += len(batch)
 
 
 def publish_artists(publisher: Publisher, only: set[str] | None) -> None:
@@ -526,9 +556,10 @@ def publish_artists(publisher: Publisher, only: set[str] | None) -> None:
                                 topTracks=json.loads(tracks or "[]"), similar=json.loads(similar or "[]"))
                 publisher.add(f"artist/{mbid}", document, old_ids)
                 count += 1
-            log(f"artists: {count} written, {publisher.uploaded} uploads")
-    publisher.flush()
+            log(f"artists: {count} written, {publisher.changed} changed")
     con.close()
+    publisher.finish("artists")
+    log(f"artists: {publisher.uploaded} uploads")
 
 
 def album_document(album: dict, names: dict[str, str]) -> dict:
@@ -610,8 +641,9 @@ def publish_albums(publisher: Publisher, only: set[str] | None) -> None:
                         track["popular"] = True
             publisher.add(f"album/{rg}", document, aliases)
             done.append((rg, listeners))
-        log(f"albums: {len(done)} written, {publisher.uploaded} uploads")
-    publisher.flush()
+        log(f"albums: {len(done)} written, {publisher.changed} changed")
+    publisher.finish("albums")
+    log(f"albums: {publisher.uploaded} uploads")
     if not publisher.dry_run and done:
         con.execute("CREATE OR REPLACE TEMP TABLE done (rg VARCHAR, listeners BIGINT)")
         con.executemany("INSERT INTO done VALUES (?, ?)", done)
@@ -644,8 +676,47 @@ def publish_genres(publisher: Publisher) -> None:
         publisher.add(f"genre/{quote(key)}", {"name": genre, "artists": members})
         index.append({"key": key, "name": genre, "artists": len(members)})
     publisher.add("genres", {"genres": sorted(index, key=lambda g: g["name"].lower())})
-    publisher.flush()
+    publisher.finish("genres")
     log(f"genres: {len(index)} written, {publisher.uploaded} uploads")
+
+
+def publish_fresh(publisher: Publisher) -> None:
+    con = connect()
+    rows = con.execute(f"""
+        SELECT s.rg::VARCHAR, s.title, s.type, s.secondaryTypes, s.firstReleaseDate, s.cover,
+               list_filter(s.artistIds, lambda id: id <> '{VARIOUS_ARTISTS}'::UUID)::VARCHAR[] AS artists, coalesce(c.name, '')
+        FROM summaries s LEFT JOIN core c ON c.id = s.artistId
+        WHERE NOT s.bootlegOnly AND s.type IN {FRESH_RELEASE_TYPES} AND length(s.firstReleaseDate) = 10
+          AND s.firstReleaseDate BETWEEN (current_date - {FRESH_RELEASE_DAYS})::VARCHAR AND (current_date + {FRESH_RELEASE_DAYS})::VARCHAR
+          AND len(artists) > 0
+        ORDER BY s.firstReleaseDate DESC, s.rg
+    """).fetchall()
+    con.close()
+    releases = [{"id": rg, "title": title, "type": kind, "secondaryTypes": secondary, "releaseDate": date,
+                 "cover": cover, "artistIds": artists, "artistName": name}
+                for rg, title, kind, secondary, date, cover, artists, name in rows]
+    publisher.add("fresh-releases", {"days": FRESH_RELEASE_DAYS, "releases": releases}, cache_control=FRESH_CACHE_CONTROL)
+    publisher.finish("fresh")
+    log(f"fresh: {len(releases)} releases, {publisher.uploaded} uploads")
+
+
+def backup_state() -> None:
+    target = root / "state-backup"
+    target.mkdir(exist_ok=True)
+    for name in ("published.db", "search-state.db", "ids.duckdb"):
+        if not (work / name).exists():
+            continue
+        part = target / f"{name}.part"
+        if name.endswith(".duckdb"):
+            shutil.copyfile(work / name, part)
+        else:
+            source = sqlite3.connect(f"file:{work / name}?mode=ro", uri=True)
+            copy = sqlite3.connect(part)
+            source.backup(copy)
+            copy.close()
+            source.close()
+        part.replace(target / name)
+        log(f"backup: {name} copied to {target}")
 
 
 def send_gotify(title: str, message: str, priority: int = 8) -> None:
@@ -764,6 +835,10 @@ if __name__ == "__main__":
         publish_albums(Publisher(dry_run), only)
     elif stage == "genres":
         publish_genres(Publisher(dry_run))
+    elif stage == "fresh":
+        publish_fresh(Publisher(dry_run))
+    elif stage == "backup":
+        backup_state()
     elif stage == "status":
         publish_status(
             sys.argv[2],

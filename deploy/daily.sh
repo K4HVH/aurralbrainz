@@ -58,6 +58,8 @@ STEP="artists"
 "$PY" "$REPO/aurral_data/build.py" artists
 STEP="genres"
 "$PY" "$REPO/aurral_data/build.py" genres
+STEP="fresh"
+"$PY" "$REPO/aurral_data/build.py" fresh
 STEP="albums"
 "$PY" "$REPO/aurral_data/build.py" albums
 if [ -f "$DATA_DIR/.cf" ]; then
@@ -66,3 +68,9 @@ if [ -f "$DATA_DIR/.cf" ]; then
   "$PY" "$REPO/aurral_data/search_sync.py" sync all
 fi
 echo "$watermark" > state/watermark
+STEP="backup"
+"$PY" "$REPO/aurral_data/build.py" backup
+if [ -f "$DATA_DIR/.cf" ]; then
+  STEP="ids"
+  "$PY" "$REPO/aurral_data/ids.py" sync
+fi

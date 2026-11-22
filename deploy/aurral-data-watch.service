@@ -1,0 +1,9 @@
+[Unit]
+Description=Alert when data.aurral.org has gone a day without a good build
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/aurral-data-watch.env
+ExecStart=/bin/sh /usr/local/lib/aurral-data-watch.sh

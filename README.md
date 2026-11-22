@@ -12,10 +12,19 @@ All JSON, gzip-encoded, under `v1/`.
 | `v1/album/<mbid>` | Release group with every release and track, per-track artist credits and popular flags, album listeners |
 | `v1/genre/<slug>` | Top 200 artists in the genre by listeners |
 | `v1/genres` | Genre index |
+| `v1/fresh-releases` | Albums, EPs and singles first released in the last 90 days or the next 90, newest first |
 
 Merged MBIDs get a copy of the current file. Listener counts show one significant figure and lists sort on two, so a file only changes when its popularity really moves. Every list has a fixed order, so the same data always builds the same bytes.
 
 Search lives in `search/`, a Cloudflare Worker on `data.aurral.org/v1/search*` (and legacy `/search/*`) backed by three Cloudflare D1 FTS5 databases (`aurral-search-artists`, `aurral-search-albums`, `aurral-search-tracks`) built by `aurral_data/search_index.py` and kept in sync daily by `aurral_data/search_sync.py`.
+
+The same Worker answers `v1/ids?keys=`, up to 100 keys a request, from an `ids` table in the tracks database. `aurral_data/ids.py` fills it from MusicBrainz's own ISRCs and Deezer links:
+
+| Key | Answers |
+|---|---|
+| `isrc:<code>` | The recording, its best-known album, and its artist |
+| `deezer-album:<id>` | The album and its artist |
+| `deezer-artist:<id>` | The artist |
 
 ## Pipeline
 
@@ -26,6 +35,16 @@ Search lives in `search/`, a Cloudflare Worker on `data.aurral.org/v1/search*` (
 5. **Build.** `aurral_data/build.py` keeps a DuckDB store. `ingest` upserts the entities an export carries, `stats` refreshes popularity, and `artists`, `albums` and `genres` upload only files whose content changed. `enrich` seeds bios and images, which later builds reapply.
 
 `deploy/daily.sh` runs at 05:00, after MusicBrainz replication: it reduces new ListenBrainz incremental dumps, exports what changed since the last replication watermark, and rebuilds. The first run each month also rebuilds similar artists (`deploy/monthly.sh`) and refreshes popularity.
+
+## What a run can cost
+
+R2 charges $4.50 per million files written, and D1 charges $1.00 per million rows written past the 50 million a month the Workers Paid plan includes. A normal night writes tens of thousands of files and costs nothing. A format change, a lost state file, or the monthly refresh can touch millions.
+
+- **Upload limit.** `artists`, `albums` and `genres` each count the files that changed before uploading any. Past `UPLOAD_LIMIT` (default 100,000) the step uploads nothing, sends the alert with the count and the price, and exits with code 3. To publish, run `ALLOW_BULK=1 sh deploy/daily.sh`. `DRY_RUN=1` gives the count without the alert.
+- **ID lookup limit.** `ids.py sync` holds the same way past `IDS_LIMIT` (default 200,000) changed rows, and does nothing until `ids.py seed` has sent the first copy. `seed` sends everything that differs, so run it early in a billing month.
+- **State.** `published.db`, `search-state.db` and `ids.duckdb` in `WORK` record what Cloudflare already has. Without them the next run sends everything again. Each good run copies them to `$DATA_DIR/state-backup/`. To restore, stop the timer and copy them back into `WORK`.
+- **Crashes.** The unit restarts a failed run up to three times, five minutes apart. Every step picks up where it stopped. A held upload does not restart.
+- **Silence.** A run that never starts sends no alert. `deploy/watch.sh` reads `_meta/status.json` and alerts when the last good run is more than 30 hours old. Run it from `aurral-data-watch.timer` on a different host than the build, with `GOTIFY_URL` and `GOTIFY_TOKEN` in `/etc/aurral-data-watch.env`.
 
 ## Setup
 
@@ -44,7 +63,7 @@ admin/configure add replication-token replication-cron
 docker compose up -d
 ```
 
-Then `apt install libgomp1` (LightGBM needs it), a Python virtualenv with this project's dependencies, and an R2 or S3 bucket in `R2_ENDPOINT`, `R2_BUCKET`, `R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY`. The build store lives in `WORK` (default `/var/lib/aurral-data`); keep it on an SSD, since a full build reads it at random. `DRY_RUN=1` builds without uploading and writes samples and content hashes to the work directory.
+Then `apt install libgomp1` (LightGBM needs it), a Python virtualenv with this project's dependencies, and an R2 or S3 bucket in `R2_ENDPOINT`, `R2_BUCKET`, `R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY`. The build store lives in `WORK` (default `/var/lib/aurral-data`); keep it on an SSD, since a full build reads it at random. `DRY_RUN=1` builds without uploading, logs how many files differ from what is published, and writes samples and content hashes to the work directory.
 
 ## Credits
 

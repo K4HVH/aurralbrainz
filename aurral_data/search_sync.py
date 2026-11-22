@@ -58,22 +58,6 @@ CREATE VIRTUAL TABLE IF NOT EXISTS artists_fts USING fts5(
     tokenize='unicode61 remove_diacritics 2'
 );
 """,
-        "triggers_sql": """
-CREATE TRIGGER IF NOT EXISTS artists_ai AFTER INSERT ON artists BEGIN
-    INSERT INTO artists_fts(rowid, name, aliases, folded)
-    VALUES (new.rowid, new.name, new.aliases, new.folded);
-END;
-CREATE TRIGGER IF NOT EXISTS artists_ad AFTER DELETE ON artists BEGIN
-    INSERT INTO artists_fts(artists_fts, rowid, name, aliases, folded)
-    VALUES ('delete', old.rowid, old.name, old.aliases, old.folded);
-END;
-CREATE TRIGGER IF NOT EXISTS artists_au AFTER UPDATE OF name, aliases, folded ON artists BEGIN
-    INSERT INTO artists_fts(artists_fts, rowid, name, aliases, folded)
-    VALUES ('delete', old.rowid, old.name, old.aliases, old.folded);
-    INSERT INTO artists_fts(rowid, name, aliases, folded)
-    VALUES (new.rowid, new.name, new.aliases, new.folded);
-END;
-""",
     },
     "albums": {
         "env_id": "D1_ALBUMS_ID",
@@ -103,22 +87,6 @@ CREATE VIRTUAL TABLE IF NOT EXISTS albums_fts USING fts5(
     content_rowid='rowid',
     tokenize='unicode61 remove_diacritics 2'
 );
-""",
-        "triggers_sql": """
-CREATE TRIGGER IF NOT EXISTS albums_ai AFTER INSERT ON albums BEGIN
-    INSERT INTO albums_fts(rowid, title, artist_name, folded)
-    VALUES (new.rowid, new.title, new.artist_name, new.folded);
-END;
-CREATE TRIGGER IF NOT EXISTS albums_ad AFTER DELETE ON albums BEGIN
-    INSERT INTO albums_fts(albums_fts, rowid, title, artist_name, folded)
-    VALUES ('delete', old.rowid, old.title, old.artist_name, old.folded);
-END;
-CREATE TRIGGER IF NOT EXISTS albums_au AFTER UPDATE OF title, artist_name, folded ON albums BEGIN
-    INSERT INTO albums_fts(albums_fts, rowid, title, artist_name, folded)
-    VALUES ('delete', old.rowid, old.title, old.artist_name, old.folded);
-    INSERT INTO albums_fts(rowid, title, artist_name, folded)
-    VALUES (new.rowid, new.title, new.artist_name, new.folded);
-END;
 """,
     },
     "tracks": {
@@ -150,24 +118,45 @@ CREATE VIRTUAL TABLE IF NOT EXISTS tracks_fts USING fts5(
     tokenize='unicode61 remove_diacritics 2'
 );
 """,
-        "triggers_sql": """
-CREATE TRIGGER IF NOT EXISTS tracks_ai AFTER INSERT ON tracks BEGIN
-    INSERT INTO tracks_fts(rowid, title, artist_name, folded)
-    VALUES (new.rowid, new.title, new.artist_name, new.folded);
-END;
-CREATE TRIGGER IF NOT EXISTS tracks_ad AFTER DELETE ON tracks BEGIN
-    INSERT INTO tracks_fts(tracks_fts, rowid, title, artist_name, folded)
-    VALUES ('delete', old.rowid, old.title, old.artist_name, old.folded);
-END;
-CREATE TRIGGER IF NOT EXISTS tracks_au AFTER UPDATE OF title, artist_name, folded ON tracks BEGIN
-    INSERT INTO tracks_fts(tracks_fts, rowid, title, artist_name, folded)
-    VALUES ('delete', old.rowid, old.title, old.artist_name, old.folded);
-    INSERT INTO tracks_fts(rowid, title, artist_name, folded)
-    VALUES (new.rowid, new.title, new.artist_name, new.folded);
-END;
-""",
     },
 }
+
+
+def insert_trigger(kind: str) -> str:
+    cols = TABLES[kind]["fts_cols"]
+    return f"""
+CREATE TRIGGER IF NOT EXISTS {kind}_ai AFTER INSERT ON {kind} BEGIN
+    INSERT INTO {kind}_fts(rowid, {", ".join(cols)}) VALUES (new.rowid, {", ".join(f"new.{col}" for col in cols)});
+END;
+"""
+
+
+def delete_trigger(kind: str) -> str:
+    cols = TABLES[kind]["fts_cols"]
+    return f"""
+CREATE TRIGGER IF NOT EXISTS {kind}_ad AFTER DELETE ON {kind} BEGIN
+    INSERT INTO {kind}_fts({kind}_fts, rowid, {", ".join(cols)}) VALUES ('delete', old.rowid, {", ".join(f"old.{col}" for col in cols)});
+END;
+"""
+
+
+def update_trigger(kind: str) -> str:
+    cols = TABLES[kind]["fts_cols"]
+    return f"""
+CREATE TRIGGER IF NOT EXISTS {kind}_au AFTER UPDATE OF {", ".join(cols)} ON {kind}
+WHEN {" OR ".join(f"old.{col} IS NOT new.{col}" for col in cols)} BEGIN
+    INSERT INTO {kind}_fts({kind}_fts, rowid, {", ".join(cols)}) VALUES ('delete', old.rowid, {", ".join(f"old.{col}" for col in cols)});
+    INSERT INTO {kind}_fts(rowid, {", ".join(cols)}) VALUES (new.rowid, {", ".join(f"new.{col}" for col in cols)});
+END;
+"""
+
+
+def reindex_only_changed_text(client: "D1Client", kind: str) -> None:
+    [statement] = client.query("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?", [f"{kind}_au"])
+    if any("WHEN" in row["sql"] for row in statement["results"]):
+        return
+    client.import_sql(f"DROP TRIGGER IF EXISTS {kind}_au;{update_trigger(kind)}", f"{kind}-update-trigger.sql")
+    log(f"sync/{kind}: update trigger now skips rows whose text did not change")
 
 
 def sql_literal(value) -> str:
@@ -380,7 +369,7 @@ DROP TABLE IF EXISTS {kind};
             )
             offset = upper
         log(f"seed/{kind}: installing FTS5 maintenance triggers")
-        client.import_sql(spec["triggers_sql"], f"{kind}-triggers.sql")
+        client.import_sql(insert_trigger(kind) + delete_trigger(kind) + update_trigger(kind), f"{kind}-triggers.sql")
 
     src.close()
     state.close()
@@ -580,6 +569,7 @@ def sync(kind: str) -> None:
         return
 
     client = d1_client(kind)
+    reindex_only_changed_text(client, kind)
     for start in range(0, len(upserts), 25_000):
         chunk = upserts[start : start + 25_000]
         sql_text = format_upsert_chunk(kind, chunk)

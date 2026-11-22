@@ -144,7 +144,7 @@ con.execute(f"CREATE TABLE mbnames AS SELECT artist, name FROM read_csv('{mb}/mb
 con.execute(f"""
     COPY (
         SELECT artist, row_number() OVER (PARTITION BY artist ORDER BY adjusted DESC, "similar") AS rank, "similar", name,
-               round(adjusted, 4) AS score
+               round(adjusted, 2) AS score
         FROM (
             SELECT t.artist, t.similar, coalesce(m.name, n.name) AS name,
                    t.score - {POPULARITY_PENALTY} * ln(coalesce(p.n, 1)) AS adjusted

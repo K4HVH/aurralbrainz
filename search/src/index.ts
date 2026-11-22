@@ -48,6 +48,13 @@ type TrackRow = {
   listeners: number;
 };
 
+type IdRow = {
+  key: string;
+  recording: string;
+  album: string;
+  artist: string;
+};
+
 type SearchArtist = {
   id: string;
   name: string;
@@ -90,6 +97,8 @@ const MAX_LIMIT = 50;
 const FTS_WINDOW = 120;
 const EXACT_WINDOW = 25;
 const MAX_TOKENS = 8;
+const MAX_ID_KEYS = 100;
+const ID_KEY = /^(?:isrc:[A-Z0-9]{12}|deezer-(?:album|artist):\d{1,20})$/;
 
 function stripDiacritics(text: string): string {
   return text.toLowerCase().normalize("NFKD").replace(/\p{Mn}+/gu, "");
@@ -489,6 +498,56 @@ function normalizedCacheKey(url: URL, query: string, limit: number, artist: stri
   return new Request(key.toString());
 }
 
+const toUuid = (hex: string) =>
+  hex ? hex.replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/, "$1-$2-$3-$4-$5") : null;
+
+async function lookupIds(db: D1Database, keys: string[]) {
+  const { results } = await sessionDb(db)
+    .prepare(
+      `SELECT key, lower(hex(recording)) AS recording, lower(hex(album)) AS album, lower(hex(artist)) AS artist
+       FROM ids WHERE key IN (${keys.map(() => "?").join(", ")})`,
+    )
+    .bind(...keys)
+    .all<IdRow>();
+  return Object.fromEntries(
+    results.map((row) => [
+      row.key,
+      { recordingId: toUuid(row.recording), albumId: toUuid(row.album), artistId: toUuid(row.artist) },
+    ]),
+  );
+}
+
+async function underLimit(request: Request, env: Env, scope: string): Promise<boolean> {
+  if (!env.SEARCH_RATE_LIMITER) return true;
+  const ip = request.headers.get("cf-connecting-ip") ?? "unknown";
+  const { success } = await env.SEARCH_RATE_LIMITER.limit({ key: `${scope}:${ip}` });
+  return success;
+}
+
+const tooManyRequests = () =>
+  new Response(JSON.stringify({ error: "Too many requests" }), {
+    status: 429,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Retry-After": "60",
+    },
+  });
+
+async function idsResponse(request: Request, env: Env, context: ExecutionContext, url: URL): Promise<Response> {
+  const keys = [...new Set((url.searchParams.get("keys") ?? "").split(","))]
+    .filter((key) => ID_KEY.test(key))
+    .sort()
+    .slice(0, MAX_ID_KEYS);
+  if (keys.length === 0) return jsonResponse({ ids: {} }, "no-store");
+  const cacheKey = new Request(`${url.origin}${url.pathname}?keys=${keys.join(",")}`);
+  const cached = await caches.default.match(cacheKey);
+  if (cached) return cached;
+  if (!(await underLimit(request, env, "ids"))) return tooManyRequests();
+  const response = jsonResponse({ ids: await lookupIds(env.TRACKS_DB, keys) });
+  context.waitUntil(caches.default.put(cacheKey, response.clone()));
+  return response;
+}
+
 export default {
   async fetch(request: Request, env: Env, context: ExecutionContext): Promise<Response> {
     if (request.method !== "GET") {
@@ -496,6 +555,7 @@ export default {
     }
     const url = new URL(request.url);
     const path = url.pathname.replace(/\/+$/, "");
+    if (path === "/v1/ids") return idsResponse(request, env, context, url);
     const rawQuery = (url.searchParams.get("q") ?? url.searchParams.get("query") ?? "").trim();
     const artist = (url.searchParams.get("artist") ?? "").trim();
     const limit = parseLimit(url.searchParams.get("limit"));
@@ -524,19 +584,7 @@ export default {
     const cached = await cache.match(cacheKey);
     if (cached) return cached;
 
-    if (env.SEARCH_RATE_LIMITER) {
-      const ip = request.headers.get("cf-connecting-ip") ?? "unknown";
-      const { success } = await env.SEARCH_RATE_LIMITER.limit({ key: `search:${ip}` });
-      if (!success) {
-        return new Response(JSON.stringify({ error: "Too many requests" }), {
-          status: 429,
-          headers: {
-            "Content-Type": "application/json; charset=utf-8",
-            "Retry-After": "60",
-          },
-        });
-      }
-    }
+    if (!(await underLimit(request, env, "search"))) return tooManyRequests();
 
     let response: Response;
     if (path === "/v1/search") {
