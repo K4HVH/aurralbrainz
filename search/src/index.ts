@@ -207,7 +207,7 @@ function scoreAlbum(
   return tier + studioBonus + popScore(row.listeners);
 }
 
-function scoreTrack(row: TrackRow, queryKey: string, tokens: string[]): number {
+function scoreTrack(row: TrackRow, queryKey: string, tokens: string[], artistTokens: string[]): number {
   let tier = 0.5;
   if (row.title_key === queryKey) {
     tier = 4.5;
@@ -218,6 +218,9 @@ function scoreTrack(row: TrackRow, queryKey: string, tokens: string[]): number {
     tier = 3.5;
   } else if (allTokensIn(tokens, `${row.title} ${row.artist_name}`)) {
     tier = 2.5;
+  }
+  if (artistTokens.length > 0 && allTokensIn(artistTokens, row.artist_name)) {
+    tier += 2.5;
   }
   return tier + popScore(row.listeners);
 }
@@ -366,7 +369,12 @@ async function searchAlbums(
     .map((entry) => entry.item);
 }
 
-async function searchTracks(db: D1Database, query: string, limit: number): Promise<SearchTrack[]> {
+async function searchTracks(
+  db: D1Database,
+  query: string,
+  limit: number,
+  artist = "",
+): Promise<SearchTrack[]> {
   const queryKey = foldKey(query);
   if (!queryKey) return [];
   const fts = buildFtsMatch(query);
@@ -379,6 +387,19 @@ async function searchTracks(db: D1Database, query: string, limit: number): Promi
       )
       .bind(queryKey, EXACT_WINDOW),
   ];
+  const titleFts = artist ? buildFtsMatch(query, "title") : null;
+  const artistFts = artist ? buildFtsMatch(artist, "artist_name") : null;
+  if (titleFts && artistFts) {
+    statements.push(
+      readDb
+        .prepare(
+          `SELECT t.id, t.title, t.title_key, t.artist_id, t.artist_name, t.album_id, t.album_title, t.cover, t.duration_ms, t.listeners
+           FROM tracks_fts f JOIN tracks t ON t.rowid = f.rowid
+           WHERE tracks_fts MATCH ? ORDER BY f.rowid ASC LIMIT ?`,
+        )
+        .bind(`(${titleFts}) AND (${artistFts})`, FTS_WINDOW),
+    );
+  }
   if (fts) {
     statements.push(
       readDb
@@ -398,9 +419,10 @@ async function searchTracks(db: D1Database, query: string, limit: number): Promi
     }
   }
   const tokens = extractTokens(query);
+  const artistTokens = artist ? extractTokens(artist) : [];
   return [...seen.values()]
     .map((row) => ({
-      score: scoreTrack(row, queryKey, tokens),
+      score: scoreTrack(row, queryKey, tokens, artistTokens),
       item: {
         recordingId: row.id,
         title: row.title,
@@ -531,7 +553,7 @@ export default {
       const albums = await searchAlbums(env.ALBUMS_DB, rawQuery, limit, artist);
       response = jsonResponse({ albums });
     } else if (path === "/v1/search/track") {
-      const tracks = await searchTracks(env.TRACKS_DB, rawQuery, limit);
+      const tracks = await searchTracks(env.TRACKS_DB, rawQuery, limit, artist);
       response = jsonResponse({ tracks });
     } else if (path === "/search/artist") {
       const artists = await searchArtists(env.ARTISTS_DB, rawQuery, limit);
