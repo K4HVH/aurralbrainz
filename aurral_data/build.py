@@ -469,7 +469,8 @@ class Publisher:
 
 def publish_artists(publisher: Publisher, only: set[str] | None) -> None:
     con = connect()
-    artist_pieces(con)
+    if not os.environ.get("SKIP_PIECES"):
+        artist_pieces(con)
     count = 0
     for bucket in "0123456789abcdef":
         cursor = con.execute("""
@@ -478,8 +479,8 @@ def publish_artists(publisher: Publisher, only: set[str] | None) -> None:
                  a AS (SELECT artist, albums FROM piece_albums WHERE left(artist::VARCHAR, 1) = ?),
                  p AS (SELECT artist, appears FROM piece_appears WHERE left(artist::VARCHAR, 1) = ?),
                  t AS (SELECT artist, tracks FROM piece_tracks WHERE left(artist::VARCHAR, 1) = ?),
-                 n AS (SELECT artist, similar FROM piece_similar WHERE left(artist::VARCHAR, 1) = ?)
-            SELECT c.id::VARCHAR, c.doc, shown(s.listeners), a.albums, p.appears, t.tracks, n.similar
+                 n AS (SELECT artist, "similar" FROM piece_similar WHERE left(artist::VARCHAR, 1) = ?)
+            SELECT c.id::VARCHAR, c.doc, shown(s.listeners), a.albums, p.appears, t.tracks, n."similar"
             FROM c LEFT JOIN s ON s.artist = c.id LEFT JOIN a ON a.artist = c.id
             LEFT JOIN p ON p.artist = c.id LEFT JOIN t ON t.artist = c.id LEFT JOIN n ON n.artist = c.id
         """, [bucket] * 6)
