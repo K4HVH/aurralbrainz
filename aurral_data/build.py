@@ -356,18 +356,21 @@ def artist_pieces(con: duckdb.DuckDBPyConnection) -> None:
         FROM artist_albums a JOIN summaries s ON s.rg = a.rg LEFT JOIN album_stats st ON st.rg = s.rg
         WHERE NOT s.bootlegOnly GROUP BY a.artist
     """)
-    con.execute(f"""
-        CREATE OR REPLACE TABLE piece_appears AS
-        SELECT artist, to_json(list(album ORDER BY rank)) AS appears FROM (
-            SELECT c.artist, struct_pack(album := {ALBUM_FIELDS}, artistId := s.artistId,
-                       artistName := coalesce(owner.name, '')) AS album,
-                   row_number() OVER (PARTITION BY c.artist ORDER BY st.listeners DESC NULLS LAST, s.firstReleaseDate DESC NULLS LAST, s.rg) AS rank
-            FROM credits c JOIN summaries s ON s.rg = c.rg LEFT JOIN album_stats st ON st.rg = s.rg
-            LEFT JOIN core owner ON owner.id = s.artistId
-            WHERE NOT s.bootlegOnly
-              AND NOT EXISTS (SELECT 1 FROM artist_albums own WHERE own.artist = c.artist AND own.rg = c.rg)
-        ) WHERE rank <= {APPEARS_ON_LIMIT} GROUP BY artist
-    """)
+    con.execute("CREATE OR REPLACE TABLE piece_appears (artist UUID, appears VARCHAR)")
+    for bucket in "0123456789abcdef":
+        con.execute(f"""
+            INSERT INTO piece_appears
+            SELECT artist, to_json(list(album ORDER BY rank)) AS appears FROM (
+                SELECT c.artist, struct_pack(album := {ALBUM_FIELDS}, artistId := s.artistId,
+                           artistName := coalesce(owner.name, '')) AS album,
+                       row_number() OVER (PARTITION BY c.artist ORDER BY st.listeners DESC NULLS LAST, s.firstReleaseDate DESC NULLS LAST, s.rg) AS rank
+                FROM (SELECT artist, rg FROM credits WHERE left(artist::VARCHAR, 1) = ?) c
+                JOIN summaries s ON s.rg = c.rg LEFT JOIN album_stats st ON st.rg = s.rg
+                LEFT JOIN core owner ON owner.id = s.artistId
+                WHERE NOT s.bootlegOnly
+                  AND NOT EXISTS (SELECT 1 FROM artist_albums own WHERE own.artist = c.artist AND own.rg = c.rg)
+            ) WHERE rank <= {APPEARS_ON_LIMIT} GROUP BY artist
+        """, [bucket])
     con.execute(f"""
         CREATE OR REPLACE TABLE piece_tracks AS
         SELECT artist, to_json(list(track ORDER BY rank)) AS tracks FROM (
