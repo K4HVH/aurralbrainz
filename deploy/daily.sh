@@ -5,7 +5,7 @@ LAB=${LAB:-/srv/similarity-lab}
 REPO=${REPO:-/opt/aurral-data}
 PY=${PY:-/opt/aurral-data-venv/bin/python}
 LB=https://data.metabrainz.org/pub/musicbrainz/listenbrainz/incremental
-export DATA_DIR WORK=${WORK:-/var/lib/aurral-data}
+export PYTHONFAULTHANDLER=1 DATA_DIR WORK=${WORK:-/var/lib/aurral-data}
 set -a; . "$DATA_DIR/.r2"; [ -f "$DATA_DIR/.gotify" ] && . "$DATA_DIR/.gotify"; set +a
 cd "$DATA_DIR"
 mkdir -p "$WORK" state exports lb-incr

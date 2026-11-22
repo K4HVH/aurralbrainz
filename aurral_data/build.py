@@ -6,6 +6,7 @@ import re
 import shutil
 import sqlite3
 import sys
+import threading
 import time
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor
@@ -418,12 +419,12 @@ class Publisher:
         self.dry_run = dry_run
         self.state = sqlite3.connect(work / ("dry-run.db" if dry_run else "published.db"))
         self.state.execute("CREATE TABLE IF NOT EXISTS files (key TEXT PRIMARY KEY, hash TEXT NOT NULL)")
-        self.pool = ThreadPoolExecutor(24)
+        self.local = threading.local()
+        self.pool = ThreadPoolExecutor(24, initializer=None if dry_run else self.connect)
         self.pending: list[tuple[str, str, bytes]] = []
         self.uploaded = 0
         if not dry_run:
             import socket
-            import threading
             if not getattr(socket.getaddrinfo, "_aurral_locked", False):
                 orig_getaddrinfo = socket.getaddrinfo
                 dns_lock = threading.Lock()
@@ -432,15 +433,18 @@ class Publisher:
                         return orig_getaddrinfo(*args, **kwargs)
                 locked_getaddrinfo._aurral_locked = True
                 socket.getaddrinfo = locked_getaddrinfo
-            import boto3
-            from botocore.config import Config
-            self.s3 = boto3.client(
-                "s3", endpoint_url=os.environ["R2_ENDPOINT"], region_name="auto",
-                aws_access_key_id=os.environ["R2_ACCESS_KEY_ID"],
-                aws_secret_access_key=os.environ["R2_SECRET_ACCESS_KEY"],
-                config=Config(max_pool_connections=32, retries={"max_attempts": 8, "mode": "adaptive"}),
-            )
         self.sample = Writer(work / "sample.jsonl") if dry_run else None
+
+    def connect(self) -> None:
+        # Threads sharing one client share its SSL context, and concurrent handshakes on it segfault in libcrypto.
+        import boto3
+        from botocore.config import Config
+        self.local.s3 = boto3.session.Session().client(
+            "s3", endpoint_url=os.environ["R2_ENDPOINT"], region_name="auto",
+            aws_access_key_id=os.environ["R2_ACCESS_KEY_ID"],
+            aws_secret_access_key=os.environ["R2_SECRET_ACCESS_KEY"],
+            config=Config(retries={"max_attempts": 8, "mode": "adaptive"}),
+        )
 
     def add(self, path: str, document: dict, aliases: list[str] = ()) -> None:
         raw = json.dumps(document, separators=(",", ":"), ensure_ascii=False).encode()
@@ -462,7 +466,7 @@ class Publisher:
         from botocore.exceptions import ClientError
         for attempt in range(8):
             try:
-                self.s3.put_object(Bucket=os.environ["R2_BUCKET"], Key=key, Body=body, ContentEncoding="gzip",
+                self.local.s3.put_object(Bucket=os.environ["R2_BUCKET"], Key=key, Body=body, ContentEncoding="gzip",
                                    ContentType="application/json; charset=utf-8", CacheControl=CACHE_CONTROL)
                 return
             except ClientError as error:
