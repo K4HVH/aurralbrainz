@@ -447,7 +447,7 @@ function toLegacyAlbum(album: SearchAlbum) {
   };
 }
 
-function jsonResponse(body: unknown, cacheControl = `public, max-age=${MAX_AGE}`): Response {
+function jsonResponse(body: unknown, cacheControl = `public, max-age=${MAX_AGE}, stale-while-revalidate=${MAX_AGE}`): Response {
   return new Response(JSON.stringify(body), {
     status: 200,
     headers: {

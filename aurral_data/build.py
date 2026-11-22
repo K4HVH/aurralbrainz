@@ -22,7 +22,7 @@ SIMILAR_LIMIT = 30
 APPEARS_ON_LIMIT = 100
 TOP_TRACKS_LIMIT = 20
 GENRE_ARTISTS_LIMIT = 200
-CACHE_CONTROL = "public, max-age=86400"
+CACHE_CONTROL = "public, max-age=86400, stale-while-revalidate=86400"
 ARTIST_IMAGE_RANK = {"poster": 0, "artist": 1, "thumb": 2, "fanart": 3, "background": 4, "banner": 8, "logo": 9}
 COVER_KINDS = {"front", "cover", "albumcover"}
 PART_KINDS = {"back", "booklet", "medium", "tray", "spine", "disc", "logo"}
@@ -45,7 +45,7 @@ def log(message: str) -> None:
 
 def connect() -> duckdb.DuckDBPyConnection:
     con = duckdb.connect(str(work / "build.duckdb"))
-    con.execute(f"SET memory_limit='{os.environ.get('DUCKDB_MEMORY', '7GB')}'")
+    con.execute(f"SET memory_limit='{os.environ.get('DUCKDB_MEMORY', '5GB')}'")
     con.execute(f"SET threads={os.environ.get('DUCKDB_THREADS', '4')}")
     con.execute(f"SET temp_directory='{work / 'tmp'}'")
     con.execute("SET preserve_insertion_order=false")
@@ -610,6 +610,105 @@ def publish_genres(publisher: Publisher) -> None:
     log(f"genres: {len(index)} written, {publisher.uploaded} uploads")
 
 
+def send_gotify(title: str, message: str, priority: int = 8) -> None:
+    url = os.environ.get("GOTIFY_URL", "").rstrip("/")
+    token = os.environ.get("GOTIFY_TOKEN", "")
+    if not url or not token:
+        return
+    import urllib.request
+    payload = json.dumps({"title": title, "message": message, "priority": priority}).encode()
+    req = urllib.request.Request(
+        f"{url}/message",
+        data=payload,
+        headers={"X-Gotify-Key": token, "Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            resp.read()
+    except Exception as exc:
+        log(f"gotify: failed to send alert: {exc}")
+
+
+def publish_status(state: str, started_at: int, error: str | None = None) -> None:
+    import datetime
+    now = int(time.time())
+    watermark_path = root / "state" / "watermark"
+    watermark = watermark_path.read_text().strip() if watermark_path.exists() else None
+    stats_month_path = root / "state" / "stats-month"
+    stats_month = stats_month_path.read_text().strip() if stats_month_path.exists() else None
+
+    counts: dict[str, int] | None = None
+    try:
+        con = duckdb.connect(str(work / "build.duckdb"), read_only=True)
+        artists, artists_with_images = con.execute("SELECT count(*), count(image) FROM core").fetchone()
+        albums, albums_with_covers = con.execute("SELECT count(*), count(cover) FROM summaries").fetchone()
+        tracks = con.execute("SELECT count(*) FROM recordings").fetchone()[0]
+        con.close()
+        published_files = 0
+        published_db = work / "published.db"
+        if published_db.exists():
+            sdb = sqlite3.connect(f"file:{published_db}?mode=ro", uri=True)
+            published_files = sdb.execute("SELECT count(*) FROM files").fetchone()[0]
+            sdb.close()
+        counts = {
+            "artists": int(artists),
+            "artistsWithImages": int(artists_with_images),
+            "albums": int(albums),
+            "albumsWithCovers": int(albums_with_covers),
+            "tracks": int(tracks),
+            "publishedFiles": int(published_files),
+        }
+    except Exception as exc:
+        log(f"status: skipped duckdb counts: {exc}")
+
+    doc = {
+        "status": state,
+        "startedAt": started_at,
+        "finishedAt": now,
+        "durationSeconds": max(0, now - started_at),
+        "error": error or None,
+        "mbWatermark": watermark,
+        "statsMonth": stats_month,
+        "counts": counts,
+    }
+    if os.environ.get("R2_ENDPOINT") and os.environ.get("R2_BUCKET"):
+        import boto3
+        from botocore.config import Config
+        s3 = boto3.client(
+            "s3", endpoint_url=os.environ["R2_ENDPOINT"], region_name="auto",
+            aws_access_key_id=os.environ["R2_ACCESS_KEY_ID"],
+            aws_secret_access_key=os.environ["R2_SECRET_ACCESS_KEY"],
+            config=Config(retries={"max_attempts": 5, "mode": "adaptive"}),
+        )
+        s3.put_object(
+            Bucket=os.environ["R2_BUCKET"],
+            Key="_meta/status.json",
+            Body=json.dumps(doc, separators=(",", ":"), ensure_ascii=False).encode(),
+            ContentType="application/json; charset=utf-8",
+            CacheControl="no-store",
+        )
+        log(f"status: uploaded _meta/status.json ({state})")
+
+    if state != "ok":
+        send_gotify(
+            "AurralBrainz daily pipeline failed",
+            f"Run failed after {doc['durationSeconds']}s.\nError: {error or 'unknown'}\nWatermark: {watermark or 'none'}",
+            priority=8,
+        )
+    elif watermark:
+        try:
+            wm_dt = datetime.datetime.fromisoformat(watermark.replace("Z", "+00:00"))
+            lag_hours = (datetime.datetime.now(datetime.timezone.utc) - wm_dt).total_seconds() / 3600
+            if lag_hours > 48:
+                send_gotify(
+                    "AurralBrainz watermark stale",
+                    f"MusicBrainz replication watermark is {lag_hours:.1f}h old ({watermark}). Check musicbrainz-docker replication on LXC 202.",
+                    priority=6,
+                )
+        except ValueError:
+            pass
+
+
 if __name__ == "__main__":
     stage = sys.argv[1]
     only = set(Path(os.environ["ONLY"]).read_text().split()) if os.environ.get("ONLY") else None
@@ -627,3 +726,9 @@ if __name__ == "__main__":
         publish_albums(Publisher(dry_run), only)
     elif stage == "genres":
         publish_genres(Publisher(dry_run))
+    elif stage == "status":
+        publish_status(
+            sys.argv[2],
+            int(sys.argv[3]) if len(sys.argv) > 3 else int(time.time()),
+            sys.argv[4] if len(sys.argv) > 4 else None,
+        )
