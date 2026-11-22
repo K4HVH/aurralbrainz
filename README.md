@@ -8,8 +8,8 @@ All JSON, gzip-encoded, under `v1/`.
 
 | Path | Contents |
 |---|---|
-| `v1/artist/<mbid>` | Profile, albums (bootleg-only albums left out), appears-on (100), top tracks (20), similar artists (30), listeners |
-| `v1/album/<mbid>` | Release group with every release and track, per-track artist credits, listeners |
+| `v1/artist/<mbid>` | Profile, albums (bootleg-only albums left out), appears-on (100), top tracks (20), similar artists (30) with their genres, listeners |
+| `v1/album/<mbid>` | Release group with every release and track, per-track artist credits and popular flags, album listeners |
 | `v1/genre/<slug>` | Top 200 artists in the genre by listeners |
 | `v1/genres` | Genre index |
 

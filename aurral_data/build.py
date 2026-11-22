@@ -22,6 +22,9 @@ VERSION = "v1"
 SIMILAR_LIMIT = 30
 APPEARS_ON_LIMIT = 100
 TOP_TRACKS_LIMIT = 20
+POPULAR_TRACKS_MIN = 4
+POPULAR_TRACKS_FLOOR = 100
+POPULAR_TRACKS_MAX = 3
 GENRE_ARTISTS_LIMIT = 200
 CACHE_CONTROL = "public, max-age=86400, stale-while-revalidate=86400"
 ARTIST_IMAGE_RANK = {"poster": 0, "artist": 1, "thumb": 2, "fanart": 3, "background": 4, "banner": 8, "logo": 9}
@@ -203,7 +206,7 @@ SCHEMAS = {
                           "artist": "UUID", "official": "BOOLEAN"}),
     "album_docs": ("rg", {"rg": "UUID", "doc": "VARCHAR", "aliases": "VARCHAR[]"}),
 }
-EXTRA_COLUMNS = {"album_docs": ', "listeners" BIGINT, "dirty" BOOLEAN DEFAULT true'}
+EXTRA_COLUMNS = {"album_docs": ', "listeners" BIGINT, "tracks_digest" VARCHAR, "dirty" BOOLEAN DEFAULT true'}
 ARTIST_TABLES = ("core", "artist_albums")
 PLACEHOLDER_ARTISTS = {
     "f731ccc4-e22a-43af-a747-64213329e088",
@@ -408,7 +411,7 @@ def artist_pieces(con: duckdb.DuckDBPyConnection) -> None:
     """)
     con.execute("""
         CREATE OR REPLACE TABLE piece_similar AS
-        SELECT n.artist, to_json(list(struct_pack(id := n."similar", name := coalesce(c.name, n.name), score := n.score, image := c.image) ORDER BY n.rank)) AS similar
+        SELECT n.artist, to_json(list(struct_pack(id := n."similar", name := coalesce(c.name, n.name), score := n.score, image := c.image, genres := coalesce(c.genres, [])) ORDER BY n.rank)) AS similar
         FROM neighbours n LEFT JOIN core c ON c.id = n."similar" GROUP BY n.artist
     """)
     log("artists: pieces built")
@@ -573,18 +576,38 @@ def album_document(album: dict, names: dict[str, str]) -> dict:
 
 def publish_albums(publisher: Publisher, only: set[str] | None) -> None:
     con = connect()
+    con.execute('ALTER TABLE album_docs ADD COLUMN IF NOT EXISTS "tracks_digest" VARCHAR')
+    con.execute(f"""
+        CREATE OR REPLACE TABLE piece_album_tracks AS
+        WITH listened AS (
+            SELECT r.rg, r.recording, st.listeners, max(st.listeners) OVER (PARTITION BY r.rg) AS top
+            FROM recordings r JOIN recording_stats st ON st.recording = r.recording
+            WHERE st.listeners * 2 >= {POPULAR_TRACKS_FLOOR}
+        ), candidates AS (
+            SELECT rg, recording, count(*) OVER (PARTITION BY rg ORDER BY listeners DESC) AS reach
+            FROM listened WHERE top >= {POPULAR_TRACKS_FLOOR} AND listeners * 2 >= top
+                AND rg IN (SELECT rg FROM recordings GROUP BY rg HAVING count(*) >= {POPULAR_TRACKS_MIN})
+        )
+        SELECT rg, list(recording::VARCHAR ORDER BY recording) AS tracks, md5(string_agg(recording::VARCHAR, ',' ORDER BY recording)) AS digest
+        FROM candidates WHERE reach <= {POPULAR_TRACKS_MAX} GROUP BY rg
+    """)
     cursor = con.execute("""
-        SELECT d.rg::VARCHAR, d.doc, d.aliases, shown(s.listeners)
-        FROM album_docs d LEFT JOIN album_stats s ON s.rg = d.rg
-        WHERE d.dirty OR d.listeners IS DISTINCT FROM shown(s.listeners)
+        SELECT d.rg::VARCHAR, d.doc, d.aliases, shown(s.listeners), t.tracks
+        FROM album_docs d LEFT JOIN album_stats s ON s.rg = d.rg LEFT JOIN piece_album_tracks t ON t.rg = d.rg
+        WHERE d.dirty OR d.listeners IS DISTINCT FROM shown(s.listeners) OR d.tracks_digest IS DISTINCT FROM t.digest
     """)
     done: list[tuple[str, int]] = []
     while rows := cursor.fetchmany(5000):
-        for rg, doc, aliases, listeners in rows:
+        for rg, doc, aliases, listeners, tracks in rows:
             if only is not None and rg not in only:
                 continue
             document = json.loads(doc)
             document["listeners"] = listeners
+            popular = set(tracks or ())
+            for release in document["releases"]:
+                for track in release["tracks"]:
+                    if track["recordingId"] in popular:
+                        track["popular"] = True
             publisher.add(f"album/{rg}", document, aliases)
             done.append((rg, listeners))
         log(f"albums: {len(done)} written, {publisher.uploaded} uploads")
@@ -593,8 +616,9 @@ def publish_albums(publisher: Publisher, only: set[str] | None) -> None:
         con.execute("CREATE OR REPLACE TEMP TABLE done (rg VARCHAR, listeners BIGINT)")
         con.executemany("INSERT INTO done VALUES (?, ?)", done)
         con.execute("""
-            UPDATE album_docs SET listeners = done.listeners, dirty = false
-            FROM done WHERE album_docs.rg::VARCHAR = done.rg
+            UPDATE album_docs SET listeners = done.listeners, tracks_digest = t.digest, dirty = false
+            FROM done LEFT JOIN piece_album_tracks t ON t.rg::VARCHAR = done.rg
+            WHERE album_docs.rg::VARCHAR = done.rg
         """)
     con.close()
 
