@@ -10,7 +10,7 @@ AurralBrainz builds the metadata Aurral reads from `data.aurral.org`: static JSO
 | LXC 202 on the `proxmox` host | The build server for `data.aurral.org`. Runs `deploy/daily.sh` at 05:00 UTC from `/opt/aurral-data` | Only by shipping a commit from `main`. Never edit files there |
 | Cloudflare | The `search/` Worker and its three D1 databases | `npx wrangler deploy` from `search/` |
 
-`/opt/aurral-data` on the LXC is a plain copy of the repo, not a git clone. Its `REVISION` file names the commit it runs.
+`/opt/aurral-data` on the LXC is a plain copy of the repo, not a git clone. Shipping writes a `REVISION` file there naming the commit it runs.
 
 ## Never touch on the LXC
 
