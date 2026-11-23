@@ -1,7 +1,7 @@
 [project]
-name = "aurral-data"
+name = "aurralbrainz"
 version = "0.1.0"
-description = "Builds and publishes Aurral's metadata files from MusicBrainz and ListenBrainz"
+description = "Builds AurralBrainz, the metadata server behind Aurral, from MusicBrainz and ListenBrainz"
 requires-python = ">=3.11"
 license = "GPL-3.0-only"
 dependencies = ["asyncpg", "boto3", "duckdb", "lightgbm", "numpy", "pandas"]
