@@ -109,18 +109,11 @@ sh $REPO/deploy/monthly.sh
 
 Skip the `lb-incr` loop and the first daily run counts those listens twice. Run it right after you download the full dump, so it only marks incrementals the dump already has.
 
-Export the whole catalog and load it:
+Then export the whole catalog from the mirror and load it. This takes hours:
 
 ```sh
-cd $DATA_DIR
-$PY $REPO/aurral_data/export.py watermark > watermark.next
-$PY $REPO/aurral_data/export.py artist all > full-artists.jsonl
-$PY $REPO/aurral_data/export.py album all > full-albums.jsonl
 sh $REPO/deploy/seed.sh
-mv watermark.next state/watermark
 ```
-
-`seed.sh` writes a fixed watermark, so the last line swaps in your mirror's real replication time.
 
 ### 4. Set up search
 
