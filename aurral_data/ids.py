@@ -1,14 +1,13 @@
 import asyncio
 import os
 import sys
-import time
 from pathlib import Path
 
 import asyncpg
 import duckdb
 
 from build import HELD_EXIT, log, send_gotify, work
-from search_sync import D1Client
+from search_sync import D1Client, import_again
 
 SQL = Path(__file__).resolve().parent / "sql"
 DSN = os.environ.get("MUSICBRAINZ_DSN", "postgresql://musicbrainz:musicbrainz@127.0.0.1:5432/musicbrainz_db")
@@ -17,8 +16,6 @@ SEND_LIMIT = int(os.environ.get("IDS_LIMIT", "200000"))
 CHUNK_ROWS = 100_000
 ROWS_PER_INSERT = 200
 ROW_PRICE_PER_MILLION = 1.00
-IMPORT_TRIES = 4
-IMPORT_RETRY_SECONDS = 30
 SCHEMA = "CREATE TABLE IF NOT EXISTS ids (key TEXT PRIMARY KEY, recording BLOB, album BLOB, artist BLOB NOT NULL) WITHOUT ROWID;"
 COLUMNS = "key VARCHAR, recording UUID, album UUID, artist UUID"
 PICK = "(r.official::INT * 4 + (s.type = 'Album')::INT * 2 + (len(s.secondaryTypes) = 0)::INT)::VARCHAR || r.rg::VARCHAR"
@@ -97,18 +94,6 @@ def upserts(rows: list[tuple]) -> str:
         lines.append(f"INSERT INTO ids (key, recording, album, artist) VALUES\n{values}\n"
                      "ON CONFLICT(key) DO UPDATE SET recording=excluded.recording, album=excluded.album, artist=excluded.artist;")
     return "\n".join(lines) + "\n"
-
-
-def import_again(client: D1Client, sql: str, name: str) -> None:
-    for attempt in range(IMPORT_TRIES):
-        try:
-            client.import_sql(sql, name)
-            return
-        except RuntimeError as error:
-            if attempt == IMPORT_TRIES - 1:
-                raise
-            log(f"ids: {name} failed, sending it again in {IMPORT_RETRY_SECONDS}s: {str(error)[:300]}")
-            time.sleep(IMPORT_RETRY_SECONDS)
 
 
 def send(bulk: bool, dry_run: bool) -> None:

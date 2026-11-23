@@ -175,6 +175,8 @@ def row_hash(values: tuple) -> str:
 
 
 IMPORT_DEADLINE_SECONDS = 600
+IMPORT_TRIES = 4
+IMPORT_RETRY_SECONDS = 30
 
 
 class D1Client:
@@ -244,10 +246,24 @@ class D1Client:
             if not poll_res.get("success"):
                 raise RuntimeError(f"D1 import poll failed ({name}): {poll_res}")
             res = poll_res["result"]
+            if res.get("success") is False:
+                raise RuntimeError(f"D1 import lost ({name}): {json.dumps(res)[:300]}")
             bookmark = res.get("at_bookmark") or bookmark
         if res.get("status") == "error":
             raise RuntimeError(f"D1 import error ({name}): {res}")
         return res
+
+
+def import_again(client: D1Client, sql: str, name: str) -> None:
+    for attempt in range(IMPORT_TRIES):
+        try:
+            client.import_sql(sql, name)
+            return
+        except RuntimeError as error:
+            if attempt == IMPORT_TRIES - 1:
+                raise
+            log(f"d1: {name} failed, sending it again in {IMPORT_RETRY_SECONDS}s: {str(error)[:300]}")
+            time.sleep(IMPORT_RETRY_SECONDS)
 
 
 def open_state() -> sqlite3.Connection:
@@ -580,7 +596,7 @@ def sync(kind: str) -> None:
     for start in range(0, len(upserts), 25_000):
         chunk = upserts[start : start + 25_000]
         sql_text = format_upsert_chunk(kind, chunk)
-        client.import_sql(sql_text, f"{kind}-sync-{start}.sql")
+        import_again(client, sql_text, f"{kind}-sync-{start}.sql")
         state.executemany(
             f"INSERT OR REPLACE INTO {kind} VALUES (?, ?, ?)",
             state_updates[start : start + 25_000],
@@ -590,7 +606,7 @@ def sync(kind: str) -> None:
     for start in range(0, len(deleted), 5_000):
         chunk = deleted[start : start + 5_000]
         sql_text = "\n".join(f"DELETE FROM {kind} WHERE id = {sql_literal(eid)};" for eid in chunk) + "\n"
-        client.import_sql(sql_text, f"{kind}-delete-{start}.sql")
+        import_again(client, sql_text, f"{kind}-delete-{start}.sql")
         state.executemany(f"DELETE FROM {kind} WHERE id = ?", [(eid,) for eid in chunk])
         state.commit()
 
