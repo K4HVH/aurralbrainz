@@ -1,4 +1,9 @@
-# AurralBrainz
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/aurralbrainz-on-dark.svg" />
+    <img src="assets/aurralbrainz-on-light.svg" width="800" alt="AurralBrainz" />
+  </picture>
+</p>
 
 AurralBrainz is the metadata server behind [Aurral](https://github.com/lklynet/aurral). Every Aurral install reads artist pages, album details, similar artists, top tracks, genres, fresh releases and catalog search from it at `data.aurral.org`. That's why Aurral works out of the box with no API keys and without every install hitting MusicBrainz.
 
