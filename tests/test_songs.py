@@ -46,6 +46,10 @@ CASES = {
         [("one", "Song", 900, "compilation ep")], [("one", "ep", 900)]),
     "a recording on a compilation and a single is a single": (
         [("one", "Song", 900, "compilation single")], [("one", "single", 900)]),
+    "a recording on a live album and an EP is an EP track": (
+        [("one", "Song", 900, "live ep")], [("one", "ep", 900)]),
+    "an unofficial EP does not make a compilation track the album version": (
+        [("edit", "Song", 9000, "mix"), ("original", "Song", 800, "~ep compilation")], [("edit", "mix", 9000)]),
     "an album still beats an EP": ([("one", "Song", 900, "album ep")], [("one", "album", 900)]),
     "a broadcast does not beat a compilation": (
         [("one", "Song", 900, "compilation broadcast")], [("one", "compilation", 900)]),
@@ -98,7 +102,8 @@ def fill(con: duckdb.DuckDBPyConnection, rows: list[tuple]) -> None:
     known = recording_ids(rows)
     for name, title, listeners, albums in rows:
         for album in albums.split():
-            con.execute("INSERT INTO recordings VALUES (?, ?, ?, 200000, ?, true)", [known[name], title, ALBUM_IDS[album], ARTIST])
+            con.execute("INSERT INTO recordings VALUES (?, ?, ?, 200000, ?, ?)",
+                        [known[name], title, ALBUM_IDS[album.lstrip("~")], ARTIST, not album.startswith("~")])
         if listeners is not None:
             con.execute("INSERT INTO recording_stats VALUES (?, ?)", [known[name], listeners])
 

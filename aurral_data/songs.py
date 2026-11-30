@@ -3,6 +3,7 @@ MIX = "list_has_any(s.secondaryTypes, ['Compilation', 'DJ-mix', 'Mixtape/Street'
 PLAIN = f"(s.type IN {CLEAN_TYPES} AND len(s.secondaryTypes) = 0)"
 PICK = " || ".join(f"({flag})::INT::VARCHAR" for flag in (
     "r.official",
+    PLAIN,
     f"s.type IN {CLEAN_TYPES} AND NOT {MIX}",
     "s.type = 'Album'",
     "len(s.secondaryTypes) = 0",
@@ -19,18 +20,18 @@ def song_key(title: str) -> str:
         ELSE lower(trim({title})) END"""
 
 
-def songs(**columns: str) -> str:
-    sources = {"title": "r.title", "durationMs": "r.durationMs", "rg": "r.rg", **columns}
-    picked = ", ".join(f"arg_max({source}, {PICK}) AS {name}" for name, source in sources.items())
+def songs() -> str:
     return f"""
-        SELECT artist, recording, song_listeners AS listeners, {", ".join(sources)} FROM (
+        SELECT artist, recording, song_listeners AS listeners, title, durationMs, rg FROM (
             SELECT *, row_number() OVER (
                 PARTITION BY artist, song ORDER BY (mix_leads AND plain) DESC, listeners DESC, recording) AS variant
             FROM (
-                SELECT *, first_value(listeners) OVER leaders AS song_listeners, first_value(mix_only) OVER leaders AS mix_leads
+                SELECT *, first_value(listeners) OVER leaders AS song_listeners, first_value(mix) OVER leaders AS mix_leads
                 FROM (
                     SELECT *, {song_key("title")} AS song FROM (
-                        SELECT r.artist, r.recording, st.listeners, bool_or({PLAIN}) AS plain, bool_and({MIX}) AS mix_only, {picked}
+                        SELECT r.artist, r.recording, st.listeners,
+                               arg_max(r.title, {PICK}) AS title, arg_max(r.durationMs, {PICK}) AS durationMs,
+                               arg_max(r.rg, {PICK}) AS rg, arg_max({PLAIN}, {PICK}) AS plain, arg_max({MIX}, {PICK}) AS mix
                         FROM recordings r
                         JOIN summaries s ON s.rg = r.rg
                         JOIN recording_stats st ON st.recording = r.recording

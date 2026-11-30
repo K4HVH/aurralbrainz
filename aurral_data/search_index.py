@@ -311,11 +311,12 @@ def tracks_query(min_listeners: int) -> str:
             t.artist::VARCHAR,
             coalesce(c.name, ''),
             t.rg::VARCHAR,
-            coalesce(t.album_title, ''),
-            t.cover,
+            coalesce(s.title, ''),
+            s.cover,
             t.durationMs,
             t.listeners
-        FROM ({songs(album_title="s.title", cover="s.cover")}) t
+        FROM ({songs()}) t
+        JOIN summaries s ON s.rg = t.rg
         LEFT JOIN dedup_core c ON c.id = t.artist
         WHERE t.listeners >= {min_listeners}
         QUALIFY row_number() OVER (PARTITION BY t.recording ORDER BY t.listeners DESC) = 1
