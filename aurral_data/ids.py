@@ -8,6 +8,7 @@ import duckdb
 
 from build import HELD_EXIT, log, send_gotify, work
 from search_sync import D1Client, import_again
+from songs import PICK
 
 SQL = Path(__file__).resolve().parent / "sql"
 DSN = os.environ.get("MUSICBRAINZ_DSN", "postgresql://musicbrainz:musicbrainz@127.0.0.1:5432/musicbrainz_db")
@@ -18,7 +19,6 @@ ROWS_PER_INSERT = 200
 ROW_PRICE_PER_MILLION = 1.00
 SCHEMA = "CREATE TABLE IF NOT EXISTS ids (key TEXT PRIMARY KEY, recording BLOB, album BLOB, artist BLOB NOT NULL) WITHOUT ROWID;"
 COLUMNS = "key VARCHAR, recording UUID, album UUID, artist UUID"
-PICK = "(r.official::INT * 4 + (s.type = 'Album')::INT * 2 + (len(s.secondaryTypes) = 0)::INT)::VARCHAR || r.rg::VARCHAR"
 
 
 async def export(folder: Path) -> None:

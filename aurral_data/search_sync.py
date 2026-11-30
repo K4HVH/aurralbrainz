@@ -19,6 +19,7 @@ from search_index import (
     fold_key,
     folded_tokens,
     log,
+    tracks_query,
 )
 
 root = Path(os.environ.get("DATA_DIR", Path(__file__).resolve().parent))
@@ -484,64 +485,7 @@ def iter_duckdb_rows(con, kind: str):
                     int(listeners or 0),
                 )
     elif kind == "tracks":
-        cursor = con.execute(f"""
-            WITH dedup_core AS (
-                SELECT DISTINCT ON (id) id, name FROM core
-            ),
-            dedup_summaries AS (
-                SELECT DISTINCT ON (rg) rg, title, type, secondaryTypes, cover, bootlegOnly FROM summaries
-            ),
-            dedup_rec_stats AS (
-                SELECT recording, max(listeners) AS listeners FROM recording_stats WHERE listeners >= {TRACK_MIN_LISTENERS} GROUP BY recording
-            )
-            SELECT
-                t.recording::VARCHAR,
-                t.title,
-                t.artist::VARCHAR,
-                coalesce(c.name, ''),
-                t.rg::VARCHAR,
-                coalesce(t.album_title, ''),
-                t.cover,
-                t.durationMs,
-                t.listeners
-            FROM (
-                SELECT *,
-                       row_number() OVER (
-                           PARTITION BY artist, regexp_replace(lower(replace(title, '&', 'and')), '[^[:alnum:]]+', '', 'g')
-                           ORDER BY listeners DESC, recording
-                       ) AS variant
-                FROM (
-                    SELECT
-                        r.artist,
-                        r.recording,
-                        st.listeners,
-                        arg_max(r.title, pick) AS title,
-                        arg_max(r.durationMs, pick) AS durationMs,
-                        arg_max(r.rg, pick) AS rg,
-                        arg_max(r.album_title, pick) AS album_title,
-                        arg_max(r.cover, pick) AS cover
-                    FROM (
-                        SELECT
-                            r.artist,
-                            r.recording,
-                            r.title,
-                            r.durationMs,
-                            r.rg,
-                            s.title AS album_title,
-                            s.cover,
-                            (r.official::INT * 4 + (s.type = 'Album')::INT * 2 + (len(s.secondaryTypes) = 0)::INT)::VARCHAR || r.rg::VARCHAR AS pick
-                        FROM recordings r
-                        JOIN dedup_summaries s ON s.rg = r.rg
-                        WHERE NOT s.bootlegOnly AND r.artist IS NOT NULL AND length(trim(coalesce(r.title, ''))) > 0
-                    ) r
-                    JOIN dedup_rec_stats st ON st.recording = r.recording
-                    GROUP BY r.artist, r.recording, st.listeners
-                )
-            ) t
-            LEFT JOIN dedup_core c ON c.id = t.artist
-            WHERE t.variant = 1
-            QUALIFY row_number() OVER (PARTITION BY t.recording ORDER BY t.listeners DESC) = 1
-        """)
+        cursor = con.execute(tracks_query(TRACK_MIN_LISTENERS))
         while rows := cursor.fetchmany(25_000):
             for rec_id, title, artist_id, artist_name, album_id, album_title, cover, duration_ms, listeners in rows:
                 yield (

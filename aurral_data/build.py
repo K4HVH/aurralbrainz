@@ -15,6 +15,8 @@ from urllib.parse import quote, unquote
 
 import duckdb
 
+from songs import songs
+
 root = Path(os.environ.get("DATA_DIR", Path(__file__).resolve().parent))
 work = Path(os.environ.get("WORK", root / "work"))
 work.mkdir(exist_ok=True)
@@ -371,6 +373,18 @@ ALBUM_FIELDS = """struct_pack(id := s.rg, title := s.title, type := s.type, seco
     cover := s.cover, trackCount := s.trackCount, listeners := shown(st.listeners))"""
 
 
+def track_pieces(con: duckdb.DuckDBPyConnection) -> None:
+    con.execute(f"""
+        CREATE OR REPLACE TABLE piece_tracks AS
+        SELECT artist, to_json(list(track ORDER BY rank)) AS tracks FROM (
+            SELECT artist, struct_pack(recordingId := recording, title := title, albumId := rg,
+                       durationMs := durationMs, listeners := shown(listeners)) AS track,
+                   row_number() OVER (PARTITION BY artist ORDER BY listeners DESC, recording) AS rank
+            FROM ({songs()})
+        ) WHERE rank <= {TOP_TRACKS_LIMIT} GROUP BY artist
+    """)
+
+
 def artist_pieces(con: duckdb.DuckDBPyConnection) -> None:
     con.execute(f"""
         CREATE OR REPLACE TABLE piece_albums AS
@@ -393,30 +407,7 @@ def artist_pieces(con: duckdb.DuckDBPyConnection) -> None:
                   AND NOT EXISTS (SELECT 1 FROM artist_albums own WHERE own.artist = c.artist AND own.rg = c.rg)
             ) WHERE rank <= {APPEARS_ON_LIMIT} GROUP BY artist
         """, [bucket])
-    con.execute(f"""
-        CREATE OR REPLACE TABLE piece_tracks AS
-        SELECT artist, to_json(list(track ORDER BY rank)) AS tracks FROM (
-            SELECT artist, listeners, struct_pack(recordingId := recording, title := title, albumId := rg,
-                       durationMs := durationMs, listeners := shown(listeners)) AS track,
-                   row_number() OVER (PARTITION BY artist ORDER BY listeners DESC, recording) AS rank
-            FROM (
-                SELECT *, row_number() OVER (
-                    PARTITION BY artist, regexp_replace(lower(replace(title, '&', 'and')), '[^[:alnum:]]+', '', 'g')
-                    ORDER BY listeners DESC, recording) AS variant
-                FROM (
-                    SELECT r.artist, r.recording, st.listeners,
-                           arg_max(r.title, pick) AS title,
-                           arg_max(r.durationMs, pick) AS durationMs,
-                           arg_max(r.rg, pick) AS rg
-                    FROM (SELECT r.*, (r.official::INT * 4 + (s.type = 'Album')::INT * 2 + (len(s.secondaryTypes) = 0)::INT)::VARCHAR || r.rg::VARCHAR AS pick
-                          FROM recordings r JOIN summaries s ON s.rg = r.rg WHERE NOT s.bootlegOnly) r
-                    JOIN recording_stats st ON st.recording = r.recording
-                    WHERE r.artist IS NOT NULL
-                    GROUP BY r.artist, r.recording, st.listeners
-                )
-            ) WHERE variant = 1
-        ) WHERE rank <= {TOP_TRACKS_LIMIT} GROUP BY artist
-    """)
+    track_pieces(con)
     con.execute("""
         CREATE OR REPLACE TABLE piece_similar AS
         SELECT n.artist, to_json(list(struct_pack(id := n."similar", name := coalesce(c.name, n.name), score := n.score, image := c.image, genres := coalesce(c.genres, [])) ORDER BY n.rank)) AS similar
