@@ -1,3 +1,4 @@
+import asyncio
 import gzip
 import hashlib
 import json
@@ -15,6 +16,7 @@ from urllib.parse import quote, unquote
 
 import duckdb
 
+from genres import export as export_genres, genre_artists
 from songs import songs
 
 root = Path(os.environ.get("DATA_DIR", Path(__file__).resolve().parent))
@@ -647,16 +649,9 @@ def publish_albums(publisher: Publisher, only: set[str] | None) -> None:
 
 
 def publish_genres(publisher: Publisher) -> None:
+    counts_path, subgenres_path = asyncio.run(export_genres(work / "genres"))
     con = connect()
-    rows = con.execute(f"""
-        SELECT genre, to_json(list(struct_pack(id := id, name := name, image := image, listeners := shown(listeners)) ORDER BY rank))
-        FROM (
-            SELECT genre, c.id, c.name, c.image, coalesce(s.listeners, 0) AS listeners,
-                   row_number() OVER (PARTITION BY genre ORDER BY coalesce(s.listeners, 0) DESC, c.id) AS rank
-            FROM (SELECT id, name, image, unnest(genres) AS genre FROM core) c
-            LEFT JOIN artist_stats s ON s.artist = c.id
-        ) WHERE rank <= {GENRE_ARTISTS_LIMIT} GROUP BY genre
-    """).fetchall()
+    rows = genre_artists(con, counts_path, subgenres_path, GENRE_ARTISTS_LIMIT)
     con.close()
     index = []
     for genre, artists in rows:

@@ -19,7 +19,7 @@ Static files, JSON and gzip-encoded, under `v1/`:
 |---|---|
 | `v1/artist/<mbid>` | Profile, albums (bootleg-only albums left out), appears-on (100), top tracks (20), similar artists (30) with their genres, listeners |
 | `v1/album/<mbid>` | Release group with every release and track, per-track artist credits and popular flags, album listeners |
-| `v1/genre/<slug>` | Top 200 artists in the genre by listeners |
+| `v1/genre/<slug>` | Top 200 artists in the genre by tag fit and listeners |
 | `v1/genres` | Genre index |
 | `v1/fresh-releases` | Albums, EPs and singles first released in the last 90 days or the next 90, newest first |
 
