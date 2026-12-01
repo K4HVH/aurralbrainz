@@ -44,7 +44,7 @@ Search runs on three D1 FTS5 databases (artists, albums, tracks). The ID table l
 5. **Build.** `aurral_data/build.py` keeps a DuckDB store. `ingest` upserts what an export carries, `stats` refreshes popularity, and `artists`, `albums`, `genres` and `fresh` upload only the files whose content changed. `enrich` seeds bios and images, and later builds reapply them. `wikidata_images.py` fills in artist images from Wikimedia Commons.
 6. **Search and IDs.** `search_index.py` builds the search databases, `search_sync.py` sends daily changes to D1, and `ids.py` does the same for the ID table.
 
-`deploy/daily.sh` runs at 05:00, after MusicBrainz replication. It reduces new ListenBrainz incrementals, exports what changed since the last replication watermark, rebuilds, and syncs search and IDs. The first run each month also rebuilds similar artists (`deploy/monthly.sh`) and refreshes popularity.
+`deploy/daily.sh` runs at 05:00, after MusicBrainz replication. It reduces new ListenBrainz incrementals, exports what changed since the last replication watermark, rebuilds, and syncs search and IDs. The first run each month refreshes popularity, and the first run each quarter also rebuilds similar artists (`deploy/monthly.sh`).
 
 ## Run your own
 
