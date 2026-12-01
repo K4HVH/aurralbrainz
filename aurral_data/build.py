@@ -70,7 +70,14 @@ def connect() -> duckdb.DuckDBPyConnection:
             ELSE (x // (10 ** (floor(log10(x)) - (digits - 1)))::BIGINT) * (10 ** (floor(log10(x)) - (digits - 1)))::BIGINT END
     """)
     con.execute(f"CREATE OR REPLACE TEMP MACRO ranked(x) AS significant(x, {RANK_DIGITS})")
-    con.execute(f"CREATE OR REPLACE TEMP MACRO shown(x) AS significant(coalesce(x, 0), {SHOWN_DIGITS})")
+    con.execute(f"""
+        CREATE OR REPLACE TEMP MACRO shown(x) AS CASE
+            WHEN coalesce(x, 0) < 10 THEN 0
+            WHEN coalesce(x, 0) < 50 THEN 10
+            WHEN coalesce(x, 0) < 100 THEN 50
+            ELSE significant(coalesce(x, 0), {SHOWN_DIGITS})
+        END
+    """)
     return con
 
 
@@ -412,7 +419,7 @@ def artist_pieces(con: duckdb.DuckDBPyConnection) -> None:
     track_pieces(con)
     con.execute("""
         CREATE OR REPLACE TABLE piece_similar AS
-        SELECT n.artist, to_json(list(struct_pack(id := n."similar", name := coalesce(c.name, n.name), score := n.score, image := c.image, genres := coalesce(c.genres, [])) ORDER BY n.rank)) AS similar
+        SELECT n.artist, to_json(list(struct_pack(id := n."similar", name := coalesce(c.name, n.name), score := round(n.score, 1), image := c.image, genres := coalesce(c.genres, [])) ORDER BY n.rank)) AS similar
         FROM neighbours n LEFT JOIN core c ON c.id = n."similar" GROUP BY n.artist
     """)
     log("artists: pieces built")
@@ -618,7 +625,7 @@ def publish_albums(publisher: Publisher, only: set[str] | None) -> None:
     cursor = con.execute("""
         SELECT d.rg::VARCHAR, d.doc, d.aliases, shown(s.listeners), t.tracks
         FROM album_docs d LEFT JOIN album_stats s ON s.rg = d.rg LEFT JOIN piece_album_tracks t ON t.rg = d.rg
-        WHERE d.dirty OR d.listeners IS DISTINCT FROM shown(s.listeners) OR d.tracks_digest IS DISTINCT FROM t.digest
+        WHERE d.dirty OR shown(d.listeners) IS DISTINCT FROM shown(s.listeners) OR d.tracks_digest IS DISTINCT FROM t.digest
     """)
     done: list[tuple[str, int]] = []
     while rows := cursor.fetchmany(5000):

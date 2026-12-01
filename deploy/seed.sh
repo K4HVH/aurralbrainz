@@ -15,4 +15,6 @@ watermark=$("$PY" "$REPO/aurral_data/export.py" watermark)
 "$PY" "$REPO/aurral_data/build.py" stats "$LAB"
 echo "$watermark" > state/watermark
 date -u +%Y-%m > state/stats-month
+month_num=$(date -u +%m | sed 's/^0//')
+echo "$(date -u +%Y)-Q$(( (month_num - 1) / 3 + 1 ))" > state/similar-quarter
 echo seeded

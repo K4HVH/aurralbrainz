@@ -48,11 +48,26 @@ STEP="ingest"
 STEP="wikidata_images"
 "$PY" "$REPO/aurral_data/wikidata_images.py"
 month=$(date -u +%Y-%m)
-if [ "$(cat state/stats-month 2>/dev/null)" != "$month" ]; then
-  STEP="monthly"
+month_num=$(date -u +%m | sed 's/^0//')
+quarter="$(date -u +%Y)-Q$(( (month_num - 1) / 3 + 1 ))"
+similar_ran=0
+if [ "$(cat state/similar-quarter 2>/dev/null)" != "$quarter" ]; then
+  STEP="similarity"
   sh "$REPO/deploy/monthly.sh"
+  similar_ran=1
+fi
+if [ "$(cat state/stats-month 2>/dev/null)" != "$month" ] || [ "$similar_ran" -eq 1 ]; then
+  STEP="stats"
   "$PY" "$REPO/aurral_data/build.py" stats "$LAB"
+  touch state/stats-publish-pending
   echo "$month" > state/stats-month
+  if [ "$similar_ran" -eq 1 ]; then
+    echo "$quarter" > state/similar-quarter
+  fi
+fi
+if [ -e state/stats-publish-pending ]; then
+  export UPLOAD_LIMIT=${UPLOAD_LIMIT:-750000}
+  export SEARCH_LIMIT=${SEARCH_LIMIT:-2500000}
 fi
 STEP="artists"
 "$PY" "$REPO/aurral_data/build.py" artists
@@ -66,6 +81,9 @@ if [ -f "$DATA_DIR/.cf" ]; then
   STEP="search_sync"
   set -a; . "$DATA_DIR/.cf"; set +a
   "$PY" "$REPO/aurral_data/search_sync.py" sync all
+fi
+if [ "${DRY_RUN:-0}" != "1" ]; then
+  rm -f state/stats-publish-pending
 fi
 echo "$watermark" > state/watermark
 STEP="backup"
