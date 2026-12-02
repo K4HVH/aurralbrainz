@@ -113,6 +113,39 @@ class SearchSyncLimitTest(unittest.TestCase):
         self.addCleanup(state.close)
         self.assertEqual(state.execute("SELECT count(*) FROM artists").fetchone()[0], 5)
 
+    def test_upserts_recover_when_d1_has_unrecorded_rowids(self):
+        d1 = sqlite3.connect(":memory:")
+        self.addCleanup(d1.close)
+        spec = search_sync.TABLES["artists"]
+        d1.executescript(
+            spec["schema"]
+            + spec["index_sql"]
+            + spec["fts_sql"]
+            + search_sync.insert_trigger("artists")
+            + search_sync.delete_trigger("artists")
+            + search_sync.update_trigger("artists")
+        )
+        initial = artist_rows(2)
+        d1.executescript(search_sync.format_upsert_chunk("artists", initial))
+        # Simulate a dropped D1 poll response: D1 committed artist-0 and artist-1
+        # (rowids 1 and 2), while search-state.db stayed empty.
+        updated_and_new = [
+            ("artist-1", "Artist One Renamed", "artist one renamed", "Artist One Renamed", "Person", "", "[]", "[]", "artist one renamed", None, 250),
+            ("artist-2", "Artist Two", "artist two", "Artist Two", "Person", "", "[]", "[]", "artist two", None, 300),
+        ]
+        _, _, import_sql, _, _ = self.run_sync(updated_and_new, limit=10, bulk=False)
+        for call in import_sql.call_args_list:
+            d1.executescript(call.args[1])
+
+        rows = dict(d1.execute("SELECT id, name FROM artists").fetchall())
+        self.assertEqual(rows["artist-1"], "Artist One Renamed")
+        self.assertEqual(rows["artist-2"], "Artist Two")
+        fts_hits = {
+            row[0]
+            for row in d1.execute("SELECT a.id FROM artists_fts JOIN artists a ON a.rowid = artists_fts.rowid WHERE artists_fts MATCH 'renamed'")
+        }
+        self.assertEqual(fts_hits, {"artist-1"})
+
 
 class ImportAgainTest(unittest.TestCase):
     def test_retries_past_four_transient_d1_drops_with_capped_backoff(self):

@@ -297,9 +297,9 @@ def format_insert_chunk(kind: str, rows: list[tuple]) -> str:
 
 
 def format_upsert_chunk(kind: str, rows: list[tuple]) -> str:
-    cols = TABLES[kind]["columns"]
+    cols = [c for c in TABLES[kind]["columns"] if c != "rowid"]
     col_list = ", ".join(cols)
-    update_cols = [c for c in cols if c not in ("rowid", "id")]
+    update_cols = [c for c in cols if c != "id"]
     update_clause = ", ".join(f"{c}=excluded.{c}" for c in update_cols)
     lines: list[str] = []
     for start in range(0, len(rows), ROWS_PER_INSERT):
@@ -532,7 +532,7 @@ def sync(kind: str, bulk: bool = False, dry_run: bool = False) -> None:
                 else:
                     rowid = next_rowid
                     next_rowid += 1
-                upserts.append((rowid, *row))
+                upserts.append(row)
                 state_updates.append((entity_id, rowid, digest))
         finally:
             con.close()
