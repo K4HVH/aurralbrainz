@@ -101,6 +101,39 @@ class SearchSyncLimitTest(unittest.TestCase):
         import_sql.assert_not_called()
         notify.assert_not_called()
 
+    def test_chunks_upserts_by_upsert_chunk_size(self):
+        self.assertEqual(search_sync.UPSERT_CHUNK_SIZE, 10_000)
+        with mock.patch.object(search_sync, "UPSERT_CHUNK_SIZE", 2):
+            _, _, import_sql, _, _ = self.run_sync(artist_rows(5), limit=10, bulk=False)
+        self.assertEqual(
+            [call.args[2] for call in import_sql.call_args_list],
+            ["artists-sync-0.sql", "artists-sync-2.sql", "artists-sync-4.sql"],
+        )
+        state = sqlite3.connect(self.state_db)
+        self.addCleanup(state.close)
+        self.assertEqual(state.execute("SELECT count(*) FROM artists").fetchone()[0], 5)
+
+
+class ImportAgainTest(unittest.TestCase):
+    def test_retries_past_four_transient_d1_drops_with_capped_backoff(self):
+        client = mock.Mock()
+        dropped = RuntimeError('D1 import lost (artists-sync-450000.sql): {"success": false, "error": "Not currently importing anything."}')
+        client.import_sql.side_effect = [dropped, dropped, dropped, dropped, {"status": "complete"}]
+        with mock.patch.object(search_sync.time, "sleep") as sleep:
+            search_sync.import_again(client, "INSERT ...;", "artists-sync-450000.sql")
+        self.assertEqual(client.import_sql.call_count, 5)
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [15, 30, 45, 60])
+
+    def test_raises_after_exhausting_import_tries(self):
+        client = mock.Mock()
+        dropped = RuntimeError("D1 import lost")
+        client.import_sql.side_effect = dropped
+        with mock.patch.object(search_sync.time, "sleep") as sleep:
+            with self.assertRaises(RuntimeError):
+                search_sync.import_again(client, "INSERT ...;", "artists-sync-0.sql")
+        self.assertEqual(client.import_sql.call_count, 8)
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [15, 30, 45, 60, 60, 60, 60])
+
 
 if __name__ == "__main__":
     unittest.main()

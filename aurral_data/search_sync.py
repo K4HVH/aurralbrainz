@@ -179,8 +179,10 @@ def row_hash(values: tuple) -> str:
 
 
 IMPORT_DEADLINE_SECONDS = 600
-IMPORT_TRIES = 4
-IMPORT_RETRY_SECONDS = 30
+IMPORT_TRIES = 8
+IMPORT_RETRY_SECONDS = 15
+IMPORT_RETRY_MAX_SECONDS = 60
+UPSERT_CHUNK_SIZE = 10_000
 
 
 class D1Client:
@@ -266,8 +268,9 @@ def import_again(client: D1Client, sql: str, name: str) -> None:
         except RuntimeError as error:
             if attempt == IMPORT_TRIES - 1:
                 raise
-            log(f"d1: {name} failed, sending it again in {IMPORT_RETRY_SECONDS}s: {str(error)[:300]}")
-            time.sleep(IMPORT_RETRY_SECONDS)
+            wait = min(IMPORT_RETRY_MAX_SECONDS, IMPORT_RETRY_SECONDS * (attempt + 1))
+            log(f"d1: {name} failed, sending it again in {wait}s: {str(error)[:300]}")
+            time.sleep(wait)
 
 
 def open_state() -> sqlite3.Connection:
@@ -553,13 +556,13 @@ def sync(kind: str, bulk: bool = False, dry_run: bool = False) -> None:
 
         client = d1_client(kind)
         reindex_only_changed_text(client, kind)
-        for start in range(0, len(upserts), 25_000):
-            chunk = upserts[start : start + 25_000]
+        for start in range(0, len(upserts), UPSERT_CHUNK_SIZE):
+            chunk = upserts[start : start + UPSERT_CHUNK_SIZE]
             sql_text = format_upsert_chunk(kind, chunk)
             import_again(client, sql_text, f"{kind}-sync-{start}.sql")
             state.executemany(
                 f"INSERT OR REPLACE INTO {kind} VALUES (?, ?, ?)",
-                state_updates[start : start + 25_000],
+                state_updates[start : start + UPSERT_CHUNK_SIZE],
             )
             state.commit()
 
