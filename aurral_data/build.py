@@ -239,6 +239,12 @@ PLACEHOLDER_ARTISTS = {
 ALBUM_TABLES = ("summaries", "releases", "credits", "recordings", "album_docs")
 
 
+def canonical_release(releases: list[dict]) -> dict:
+    official = [release for release in releases if clean(release.get("status")) == "Official"]
+    return min(official or releases or [{}], key=lambda release: (
+        release_date(release.get("releasedate")) or "9999", release.get("id") or ""))
+
+
 def stage_artists(artists_file: Path, out: dict[str, Writer]) -> list[str]:
     merged: list[str] = []
     count = 0
@@ -270,8 +276,7 @@ def stage_albums(albums_file: Path, out: dict[str, Writer], names: dict[str, str
     count = 0
     for album in records(albums_file):
         statuses = sorted({clean(r.get("status")) for r in album.get("releases") or [] if clean(r.get("status"))})
-        official = [r for r in album.get("releases") or [] if clean(r.get("status")) == "Official"]
-        chosen = min(official or album.get("releases") or [{}], key=lambda r: (release_date(r.get("releasedate")) or "9999", r.get("id") or ""))
+        chosen = canonical_release(album.get("releases") or [])
         artist_ids = sorted(a["id"] for a in album.get("artists") or [])
         out["summaries"].write({
             "rg": album["id"], "title": clean(album.get("title")), "type": clean(album.get("type")) or "Album",
@@ -616,6 +621,7 @@ def album_document(album: dict, names: dict[str, str]) -> dict:
         "releaseDate": release_date(album.get("releasedate")), "genres": clean_list(album.get("genres")),
         "aliases": clean_list(album.get("aliases")), "overview": clean(album.get("overview")),
         "images": album_images, "cover": album_cover(album_images), "links": links(album.get("links")),
+        "artworkLinks": clean_list(canonical_release(album.get("releases") or []).get("artworklinks")),
         "releases": releases, "rating": rating(album.get("rating")),
     }
 
@@ -648,6 +654,7 @@ def publish_albums(publisher: Publisher, only: set[str] | None) -> None:
             if only is not None and rg not in only:
                 continue
             document = json.loads(doc)
+            document.pop("artworkLinks", None)
             document["listeners"] = listeners
             popular = set(tracks or ())
             for release in document["releases"]:
