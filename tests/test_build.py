@@ -249,6 +249,23 @@ class BuildChurnTest(unittest.TestCase):
             mbid(1): [], mbid(2): ["Live"], mbid(5): [],
         })
 
+    def test_fresh_feed_preserves_release_statuses_from_album_summaries(self):
+        with self.build.connect() as con:
+            for name in ("core", "summaries"):
+                _, columns = self.build.SCHEMAS[name]
+                spec = ", ".join(f'"{col}" {kind}' for col, kind in columns.items())
+                con.execute(f"CREATE TABLE {name} ({spec})")
+            con.executemany("""
+                INSERT INTO summaries (rg, type, secondaryTypes, releaseStatuses, firstReleaseDate, artistIds, bootlegOnly)
+                VALUES (?, 'Album', ?, ?, current_date::VARCHAR, [?::UUID], false)
+            """, [(mbid(1), ["Live"], ["Official", "Promotion"], mbid(9)), (mbid(2), [], [], mbid(9))])
+        publisher = mock.Mock(uploaded=0)
+        self.build.publish_fresh(publisher)
+        releases = publisher.add.call_args.args[1]["releases"]
+        self.assertEqual([(row["id"], row["secondaryTypes"], row["releaseStatuses"]) for row in releases], [
+            (mbid(1), ["Live"], ["Official", "Promotion"]), (mbid(2), [], []),
+        ])
+
     def test_piece_similar_rounds_score_to_one_decimal(self):
         con = self.build.connect()
         try:

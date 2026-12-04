@@ -698,7 +698,7 @@ def publish_genres(publisher: Publisher) -> None:
 def publish_fresh(publisher: Publisher) -> None:
     con = connect()
     rows = con.execute(f"""
-        SELECT s.rg::VARCHAR, s.title, s.type, s.secondaryTypes, s.firstReleaseDate, s.cover,
+        SELECT s.rg::VARCHAR, s.title, s.type, s.secondaryTypes, s.releaseStatuses, s.firstReleaseDate, s.cover,
                list_filter(s.artistIds, lambda id: id <> '{VARIOUS_ARTISTS}'::UUID)::VARCHAR[] AS artists, coalesce(c.name, '')
         FROM summaries s LEFT JOIN core c ON c.id = s.artistId
         WHERE NOT s.bootlegOnly AND s.type IN {FRESH_RELEASE_TYPES} AND length(s.firstReleaseDate) = 10
@@ -707,9 +707,9 @@ def publish_fresh(publisher: Publisher) -> None:
         ORDER BY s.firstReleaseDate DESC, s.rg
     """).fetchall()
     con.close()
-    releases = [{"id": rg, "title": title, "type": kind, "secondaryTypes": secondary, "releaseDate": date,
+    releases = [{"id": rg, "title": title, "type": kind, "secondaryTypes": secondary, "releaseStatuses": statuses, "releaseDate": date,
                  "cover": cover, "artistIds": artists, "artistName": name}
-                for rg, title, kind, secondary, date, cover, artists, name in rows]
+                for rg, title, kind, secondary, statuses, date, cover, artists, name in rows]
     publisher.add("fresh-releases", {"days": FRESH_RELEASE_DAYS, "releases": releases}, cache_control=FRESH_CACHE_CONTROL)
     publisher.finish("fresh")
     log(f"fresh: {len(releases)} releases, {publisher.uploaded} uploads")
