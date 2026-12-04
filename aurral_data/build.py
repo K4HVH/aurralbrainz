@@ -342,6 +342,19 @@ def ingest(artists_file: Path, albums_file: Path) -> None:
     con.close()
 
 
+def changed_album_classifications(con: duckdb.DuckDBPyConnection, snapshot: Path) -> set[str]:
+    return {rg for (rg,) in con.execute("""
+        SELECT incoming.rg::VARCHAR
+        FROM read_csv(?, auto_detect = false, header = false, delim = ',', columns = {
+            'rg': 'UUID', 'type': 'VARCHAR', 'secondaryTypes': 'JSON', 'releaseStatuses': 'JSON'
+        }) incoming
+        LEFT JOIN summaries previous USING (rg)
+        WHERE incoming.type IS DISTINCT FROM previous.type
+           OR list_sort(incoming.secondaryTypes::VARCHAR[]) IS DISTINCT FROM previous.secondaryTypes
+           OR list_sort(incoming.releaseStatuses::VARCHAR[]) IS DISTINCT FROM previous.releaseStatuses
+    """, [str(snapshot)]).fetchall()}
+
+
 def counted(con: duckdb.DuckDBPyConnection, table: str, key: str, source: str) -> None:
     parts = work / f"parts-{table}"
     shutil.rmtree(parts, ignore_errors=True)
@@ -399,7 +412,9 @@ def artist_pieces(con: duckdb.DuckDBPyConnection) -> None:
         CREATE OR REPLACE TABLE piece_albums AS
         SELECT a.artist, to_json(list({ALBUM_FIELDS} ORDER BY s.firstReleaseDate DESC NULLS LAST, s.title, s.rg)) AS albums
         FROM artist_albums a JOIN summaries s ON s.rg = a.rg LEFT JOIN album_stats st ON st.rg = s.rg
-        WHERE NOT s.bootlegOnly GROUP BY a.artist
+        WHERE len(s.releaseStatuses) = 0
+           OR NOT list_has_all(['Bootleg', 'Promotion', 'Pseudo-Release'], s.releaseStatuses)
+        GROUP BY a.artist
     """)
     con.execute("CREATE OR REPLACE TABLE piece_appears (artist UUID, appears VARCHAR)")
     for bucket in "0123456789abcdef":

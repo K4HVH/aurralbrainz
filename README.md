@@ -38,7 +38,7 @@ Search runs on three D1 FTS5 databases (artists, albums, tracks). The ID table l
 ## How it builds
 
 1. **Mirror.** A MusicBrainz database-only mirror from [musicbrainz-docker](https://github.com/metabrainz/musicbrainz-docker), replicated daily.
-2. **Export.** `aurral_data/export.py` reads artists and release groups from the mirror as JSON lines. It exports everything (`all`), what changed (`since <ISO time>`), or IDs on stdin.
+2. **Export.** `aurral_data/export.py` reads artists and release groups from the mirror as JSON lines. It exports everything (`all`), what changed (`since <ISO time>`), or IDs on stdin. Incremental album exports also compare the mirror's primary types, secondary types, and release statuses with the build store so corrections get through even when timestamps stay the same.
 3. **ListenBrainz.** `listenbrainz/reduce_artists.py` and `reduce_tracks.py` reduce one full dump, then each daily incremental, to per-user artist, recording and release counts.
 4. **Similar artists.** `similarity/mb_features.sql` exports MusicBrainz relationships, `top_users.py` keeps each user's top 1,000 artists, and `similarity/build.py` scores candidates with the LightGBM model in `similarity/model` and writes `similar.parquet`.
 5. **Build.** `aurral_data/build.py` keeps a DuckDB store. `ingest` upserts what an export carries, `stats` refreshes popularity, and `artists`, `albums`, `genres` and `fresh` upload only the files whose content changed. `enrich` seeds bios and images, and later builds reapply them. `wikidata_images.py` fills in artist images from Wikimedia Commons.

@@ -3,6 +3,7 @@ import datetime
 import json
 import os
 import sys
+import tempfile
 from pathlib import Path
 
 import asyncpg
@@ -86,7 +87,19 @@ async def ids_for(db: asyncpg.Pool, kind: str, mode: str, since: str | None) -> 
         rows = await db.fetch(query(f"updated_{kind}s"), moment)
     else:
         return [line.strip() for line in sys.stdin if line.strip()]
-    return sorted(str(row["gid"]) for row in rows)
+    ids = {str(row["gid"]) for row in rows}
+    if kind == "album" and mode == "since":
+        from build import changed_album_classifications, connect, work
+
+        if (work / "build.duckdb").exists():
+            with tempfile.TemporaryDirectory(dir=work) as directory:
+                snapshot = Path(directory) / "classifications.csv"
+                await db.copy_from_query(query("album_classifications"), output=snapshot, format="csv")
+                with connect() as con:
+                    changed = changed_album_classifications(con, snapshot)
+            print(f"found {len(changed - ids)} additional albums with changed classifications", file=sys.stderr)
+            ids.update(changed)
+    return sorted(ids)
 
 
 async def main() -> None:
@@ -105,4 +118,5 @@ async def main() -> None:
     sys.stdout.flush()
 
 
-asyncio.run(main())
+if __name__ == "__main__":
+    asyncio.run(main())
