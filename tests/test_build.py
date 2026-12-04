@@ -1,10 +1,12 @@
 import csv
 import json
+import sqlite3
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
+from urllib.error import URLError
 from uuid import UUID
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "aurral_data"))
@@ -24,6 +26,98 @@ class BuildChurnTest(unittest.TestCase):
         patcher = mock.patch.object(build, "work", Path(self.tmp.name))
         patcher.start()
         self.addCleanup(patcher.stop)
+
+    def test_artwork_sources_prefer_canonical_release_and_skip_conflicting_ids(self):
+        import catalog_artwork as artwork
+
+        official = {
+            "id": mbid(2), "status": "Official", "releasedate": "1980-01-01",
+            "artworklinks": ["https://www.deezer.com/album/42"],
+        }
+        reissue = {
+            "id": mbid(3), "status": "Official", "releasedate": "2024-01-01",
+            "artworklinks": ["https://www.deezer.com/album/21"],
+        }
+        group_links = [{"target": "https://www.deezer.com/album/11"}]
+        doc = self.build.album_document({
+            "id": mbid(1), "releases": [reissue, official], "links": group_links,
+        }, {})
+        self.assertEqual(artwork.document_sources("album", doc), [artwork.Source("album", "deezer", "42")])
+        doc["artworkLinks"].append("https://www.deezer.com/album/21")
+        self.assertEqual(artwork.document_sources("album", doc), [])
+        self.assertEqual(artwork.document_sources("album", {"links": [
+            {"target": "https://www.deezer.com/album/11"},
+            {"target": "https://www.deezer.com/album/21"},
+        ]}), [])
+        self.assertEqual(artwork.document_sources("artist", {"links": [
+            {"target": "https://www.deezer.com/artist/11"},
+            {"target": "https://www.deezer.com/en/artist/11"},
+            {"target": "https://www.deezer.com/artist/21"},
+        ]}), [])
+
+    def test_catalog_artwork_fills_missing_images_and_survives_reingest(self):
+        import catalog_artwork as artwork
+
+        con = self.build.connect()
+        self.addCleanup(con.close)
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        db.execute("CREATE TABLE enrichment (mbid TEXT PRIMARY KEY, overview TEXT, images TEXT NOT NULL)")
+        db.execute("CREATE TABLE catalog_artwork_checked (mbid TEXT PRIMARY KEY, retry_at INTEGER NOT NULL)")
+        con.execute("CREATE TABLE core (id UUID, image VARCHAR, doc VARCHAR)")
+        con.execute("CREATE TABLE artist_stats (artist UUID, listeners BIGINT)")
+        con.execute("CREATE TABLE summaries (rg UUID, cover VARCHAR, bootlegOnly BOOLEAN)")
+        con.execute("CREATE TABLE album_stats (rg UUID, listeners BIGINT)")
+        con.execute("CREATE TABLE album_docs (rg UUID, doc VARCHAR, dirty BOOLEAN)")
+        deezer_artist = "https://www.deezer.com/en/artist/12"
+        deezer_album = "https://www.deezer.com/en/album/34"
+        apple_album = "https://music.apple.com/gb/album/example/56"
+        artist_photo = "https://cdn-images.dzcdn.net/images/artist/abc/1000x1000-000000-80-0-0.jpg"
+        apple_stem = "https://is1-ssl.mzstatic.com/image/thumb/Music124/v4/art.jpg/"
+        archive_cover = "https://coverartarchive.org/release/example/1-1200.jpg"
+        con.execute("INSERT INTO core VALUES (?, NULL, ?)", (mbid(1), json.dumps({
+            "images": [],
+            "links": [{"target": deezer_artist}],
+        })))
+        for n, cover in [(2, None), (3, archive_cover)]:
+            con.execute("INSERT INTO summaries VALUES (?, ?, false)", (mbid(n), cover))
+            con.execute("INSERT INTO album_docs VALUES (?, ?, false)", (mbid(n), json.dumps({
+                "images": [],
+                "links": [{"target": deezer_album}, {"target": apple_album}],
+            })))
+
+        def lookup(source):
+            if source.kind == "artist":
+                return artwork.artwork_url(source, {"id": 12, "picture_xl": artist_photo})
+            if source.provider == "deezer":
+                raise URLError("offline")
+            self.assertEqual(source.country, "gb")
+            return artwork.artwork_url(source, {"results": [
+                {"collectionId": 57, "wrapperType": "collection", "artworkUrl100": "wrong"},
+                {"collectionId": 56, "wrapperType": "collection", "artworkUrl100": apple_stem + "100x100bb.jpg"},
+            ]})
+
+        for kind, expected_requests in [("artist", 1), ("album", 2)]:
+            updates, requested = artwork.collect(con, db, kind, 3, lookup, lambda _: None)
+            self.assertEqual(requested, expected_requests)
+            artwork.apply(con, kind, updates)
+
+        self.assertEqual(con.execute("SELECT image FROM core").fetchone()[0], artist_photo)
+        apple_cover = apple_stem + "600x600bb.jpg"
+        self.assertEqual(con.execute("SELECT cover FROM summaries ORDER BY rg").fetchall(),
+                         [(apple_cover,), (archive_cover,)])
+        doc, dirty = con.execute("SELECT doc, dirty FROM album_docs WHERE rg = ?", [mbid(2)]).fetchone()
+        self.assertEqual(json.loads(doc)["cover"], apple_cover)
+        self.assertTrue(dirty)
+
+        with mock.patch.object(self.build.sqlite3, "connect", return_value=db):
+            reingested = self.build.Enrichment().apply("album", {"id": mbid(2), "images": []})
+        self.assertEqual(self.build.album_cover(self.build.images(reingested["images"])), apple_cover)
+
+        con.execute("UPDATE summaries SET cover = NULL WHERE rg = ?", [mbid(2)])
+        updates, requested = artwork.collect(con, db, "album", 3, lookup, lambda _: None)
+        self.assertEqual(requested, 0)
+        self.assertEqual([row[0] for row in updates], [mbid(2)])
 
     def test_shown_buckets_low_listener_counts(self):
         con = self.build.connect()

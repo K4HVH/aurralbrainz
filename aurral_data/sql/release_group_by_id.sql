@@ -128,6 +128,14 @@ SELECT
               release.name AS Title,
               release.comment AS Disambiguation,
               release_status.name AS Status,
+              array(
+                SELECT DISTINCT url.url
+                  FROM l_release_url
+                       JOIN url ON url.id = l_release_url.entity1
+                 WHERE l_release_url.entity0 = release.id
+                   AND (url.url ~ '^https?://(www\.)?deezer\.com/'
+                     OR url.url ~ '^https?://(music|itunes)\.apple\.com/')
+              ) AS ArtworkLinks,
               (
                 SELECT 
                   COALESCE(

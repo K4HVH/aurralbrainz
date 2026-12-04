@@ -55,5 +55,17 @@ SELECT DISTINCT release_group.gid
 SELECT DISTINCT release_group.gid
   FROM release_group
          JOIN release ON release.release_group = release_group.id
+         JOIN l_release_url ON l_release_url.entity0 = release.id
+         JOIN url ON url.id = l_release_url.entity1
+ WHERE url.last_updated > $1
+   AND release.status = 1
+   AND (url.url ~ '^https?://(www\.)?deezer\.com/'
+     OR url.url ~ '^https?://(music|itunes)\.apple\.com/')
+
+ UNION
+
+SELECT DISTINCT release_group.gid
+  FROM release_group
+         JOIN release ON release.release_group = release_group.id
          JOIN cover_art_archive.cover_art ON cover_art_archive.cover_art.release = release.id
  WHERE cover_art_archive.cover_art.date_uploaded > $1
