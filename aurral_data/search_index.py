@@ -13,7 +13,7 @@ from songs import songs
 
 root = Path(os.environ.get("DATA_DIR", Path(__file__).resolve().parent))
 work = Path(os.environ.get("WORK", root / "work"))
-TRACK_MIN_LISTENERS = int(os.environ.get("TRACK_MIN_LISTENERS", "25"))
+TRACK_MIN_LISTENERS = int(os.environ.get("TRACK_MIN_LISTENERS", "0"))
 MAX_ALIASES = 20
 MAX_GENRES = 8
 NON_ALNUM_RE = re.compile(r"[^\w]+|_", re.UNICODE)
@@ -315,7 +315,7 @@ def tracks_query(min_listeners: int) -> str:
             s.cover,
             t.durationMs,
             t.listeners
-        FROM ({songs()}) t
+        FROM ({songs(unplayed=True)}) t
         JOIN summaries s ON s.rg = t.rg
         LEFT JOIN dedup_core c ON c.id = t.artist
         WHERE t.listeners >= {min_listeners}

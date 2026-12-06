@@ -20,23 +20,24 @@ def song_key(title: str) -> str:
         ELSE lower(trim({title})) END"""
 
 
-def songs() -> str:
+def songs(unplayed: bool = False) -> str:
+    stats = "LEFT JOIN" if unplayed else "JOIN"
     return f"""
         SELECT artist, recording, song_listeners AS listeners, title, durationMs, rg FROM (
             SELECT *, row_number() OVER (
-                PARTITION BY artist, song ORDER BY (mix_leads AND plain) DESC, listeners DESC, recording) AS variant
+                PARTITION BY artist, song ORDER BY (mix_leads AND plain AND listeners > 0) DESC, listeners DESC, (listeners = 0 AND plain) DESC, recording) AS variant
             FROM (
                 SELECT *, first_value(listeners) OVER leaders AS song_listeners, first_value(mix) OVER leaders AS mix_leads
                 FROM (
                     SELECT *, {song_key("title")} AS song FROM (
-                        SELECT r.artist, r.recording, st.listeners,
+                        SELECT r.artist, r.recording, coalesce(st.listeners, 0) AS listeners,
                                arg_max(r.title, {PICK}) AS title, arg_max(r.durationMs, {PICK}) AS durationMs,
                                arg_max(r.rg, {PICK}) AS rg, arg_max({PLAIN}, {PICK}) AS plain, arg_max({MIX}, {PICK}) AS mix
                         FROM recordings r
                         JOIN summaries s ON s.rg = r.rg
-                        JOIN recording_stats st ON st.recording = r.recording
+                        {stats} recording_stats st ON st.recording = r.recording
                         WHERE NOT s.bootlegOnly AND r.artist IS NOT NULL AND length(trim(coalesce(r.title, ''))) > 0
-                        GROUP BY r.artist, r.recording, st.listeners
+                        GROUP BY r.artist, r.recording, coalesce(st.listeners, 0)
                     )
                 )
                 WINDOW leaders AS (PARTITION BY artist, song ORDER BY listeners DESC, recording)

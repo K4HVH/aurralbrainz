@@ -144,6 +144,32 @@ class SongsTest(unittest.TestCase):
                 with self.subTest(label, source=source):
                     self.assertEqual(found, [("first", "mix", 900), ("second", "ep", 800)])
 
+    def test_search_indexes_songs_nobody_played_or_few_did(self):
+        rows = [("hit", "Song", 9000, "ep"), ("remix", "Song (Sinden Remix)", 3, "single"),
+                ("quiet", "Quiet", None, "ep")]
+        found = self.picks(rows)
+        self.assertEqual(found["artist file"], [("hit", "ep", 9000), ("remix", "single", 0)])
+        expected = [("hit", "ep", 9000), ("remix", "single", 3), ("quiet", "ep", 0)]
+        self.assertEqual(found["search index"], expected)
+        self.assertEqual(found["search sync"], expected)
+
+    def test_search_keeps_the_album_version_of_a_song_nobody_played(self):
+        rows = [("hit", "Other", 500, "ep"), ("edit", "Song", None, "mix"), ("original", "Song", None, "album")]
+        found = self.picks(rows)
+        self.assertEqual(found["artist file"], [("hit", "ep", 500)])
+        for source in ("search index", "search sync"):
+            self.assertEqual(found[source], [("hit", "ep", 500), ("original", "album", 0)])
+
+    def test_search_floor_still_drops_quiet_songs_when_set(self):
+        rows = [("hit", "Song", 9000, "ep"), ("remix", "Song (Sinden Remix)", 3, "single"),
+                ("quiet", "Quiet", None, "ep")]
+        fill(self.con, rows)
+        path = Path(SCRATCH.name) / "floor.sqlite"
+        search_index.build_tracks_db(self.con, path, 25)
+        index = sqlite3.connect(path)
+        self.addCleanup(index.close)
+        self.assertEqual(index.execute("SELECT title FROM tracks").fetchall(), [("Song",)])
+
 
 class IdsTest(unittest.TestCase):
     def test_an_isrc_names_the_ep_over_a_compilation(self):
